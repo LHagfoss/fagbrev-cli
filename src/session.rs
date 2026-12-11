@@ -8,6 +8,7 @@ use std::{
     env,
     fmt::{self, Display},
     fs::{self, File, TryLockError},
+    io::IsTerminal,
     path::Path,
     time::{Duration, Instant},
 };
@@ -118,6 +119,10 @@ async fn start(headful: bool) -> Result<Session> {
     }
 
     let lock = lock_profile().await?;
+    // Reading takes seconds; `shutdown` takes the note away again.
+    if !headful && std::io::stderr().is_terminal() {
+        eprint!("Reading Fagbrev.io...");
+    }
     let (browser, handler) = Browser::launch(browser_config(headful)?)
         .await
         .map_err(|error| {
@@ -232,6 +237,9 @@ pub async fn shutdown() {
         close_page(page).await;
     }
     session.handler.abort();
+    if std::io::stderr().is_terminal() {
+        eprint!("\r\x1b[2K");
+    }
 }
 
 /// Let the open page save downloads into `directory`.

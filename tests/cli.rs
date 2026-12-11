@@ -149,11 +149,6 @@ fn bad_entries_are_refused_before_any_browser() {
             "text",
             "--goal",
         ),
-        (
-            vec!["write", "delete", "../x", "--updated-at", "now"],
-            "",
-            "",
-        ),
         (vec!["logout"], "", ""),
     ] {
         if args == ["logout"] {
@@ -178,9 +173,23 @@ fn a_missing_browser_is_a_json_error() {
 fn wrong_usage_exits_with_2() {
     let home = Home::new("usage");
     assert_eq!(home.run(&["goals", "22"], "").status.code(), Some(2));
+    let bad_id = ["write", "delete", "../x", "--updated-at", "now"];
+    assert_eq!(home.run(&bad_id, "").status.code(), Some(2));
     let version = home.run(&["--version"], "");
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
         concat!("fagbrev ", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[test]
+fn piped_output_is_json_and_completions_are_a_script() {
+    let home = Home::new("output");
+    assert_eq!(
+        home.ok(&["drafts", "list"], ""),
+        home.ok(&["drafts", "list", "--json"], "")
+    );
+    let script = home.run(&["completions", "zsh"], "");
+    assert!(script.status.success());
+    assert!(String::from_utf8_lossy(&script.stdout).starts_with("#compdef fagbrev"));
 }

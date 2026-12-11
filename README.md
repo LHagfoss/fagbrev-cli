@@ -1,14 +1,18 @@
 # fagbrev
 
 Read and write your own [Fagbrev.io](https://fagbrev.io) apprenticeship from the
-terminal. It is made for AI agents as much as for people: every command prints
-JSON, and nothing on Fagbrev.io changes without `--confirm`.
+terminal. It is made for AI agents as much as for people: you get text in a
+terminal and JSON everywhere else, and nothing on Fagbrev.io changes without
+`--confirm`.
 
 ## Install
 
 You need Google Chrome.
 
 ```bash
+# Homebrew
+brew install lhagfoss/tap/fagbrev
+
 # macOS (Apple Silicon) and Linux
 curl -fsSL https://raw.githubusercontent.com/LHagfoss/fagbrev-cli/main/scripts/install.sh | bash
 
@@ -18,8 +22,6 @@ irm https://raw.githubusercontent.com/LHagfoss/fagbrev-cli/main/scripts/install.
 # From source
 cargo install --git https://github.com/LHagfoss/fagbrev-cli --locked
 ```
-
-The install scripts need a release from v0.2.0 on.
 
 Then log in once. A browser window opens, you log in, and it closes itself:
 
@@ -34,19 +36,27 @@ fagbrev status
 | --- | --- |
 | `login`, `logout` | Save or remove your login |
 | `status` | Progress, document counts and what is waiting for you |
-| `goals [N] [--delmal M]` | The 21 competency goals, or one with its delmål |
+| `goals [N] [--delmal M]` | The 21 competency goals, or one with its delmål; `--missing` for those without documentation |
 | `tasks [N]` | The half-year tasks |
 | `docs [ID]` | Your documentation, with `--status`, `--query` and `--page`, or one document |
-| `feedback ID` | Feedback on a document |
+| `feedback [ID]` | What to correct, or the feedback on one document |
 | `conversations`, `training` | Assessment conversations; courses and gatherings |
 | `attachments list\|download` | Files on a document, its feedback or a goal |
 | `context [--goal N]` | Status, documents and a goal in one read |
 | `reuse find\|template` | Earlier text that fits a goal, or a template for one |
 | `drafts list\|show\|save\|delete` | Drafts kept on this machine only |
 | `write submit\|update\|delete\|request-approval` | Change documentation on Fagbrev.io |
+| `completions SHELL` | Tab completion for your shell |
 | `inspect [PAGE]` | A page's visible text, for debugging |
 
-`fagbrev COMMAND --help` lists the options.
+`fagbrev COMMAND --help` lists the options. `--json` gives JSON in a terminal
+too. Wherever a command takes a document ID, the link to its page works as well.
+
+For tab completion in zsh, put this in `~/.zshrc`, after `compinit`:
+
+```bash
+source <(fagbrev completions zsh)
+```
 
 ## Writing
 
@@ -69,7 +79,7 @@ its folder into your agent's skills as `fagbrev`. Because reads and writes are
 separate commands, you can allow `fagbrev` and still be asked about
 `fagbrev write`.
 
-Failures are one JSON object on stderr, `{"ok": false, "code": ..., "error": ...}`.
+Pass `--json` if your agent's shell is a terminal. Failures are one JSON object on stderr, `{"ok": false, "code": ..., "error": ...}`.
 The exit code is 1 for a failure, 2 for wrong usage and 3 when you need to log in.
 
 ## Coming from the MCP server

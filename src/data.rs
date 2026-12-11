@@ -142,6 +142,18 @@ pub struct FeedbackRecord {
     pub attachments: Vec<AttachmentMetadata>,
 }
 
+/// A document that needs correction, with what to correct.
+#[derive(Debug, Clone, Serialize)]
+pub struct DocumentFeedback {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    pub feedback: Vec<FeedbackRecord>,
+}
+
 /// A file attachment observed in a Fagbrev page. The ordinal is UI-local and
 /// scoped to the selected source; it is not a Firebase ID.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

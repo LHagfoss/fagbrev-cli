@@ -8,8 +8,12 @@ mod drafts;
 mod paths;
 mod reuse;
 mod session;
+mod text;
 
-use std::{io::Write, process::ExitCode};
+use std::{
+    io::{IsTerminal, Write},
+    process::ExitCode,
+};
 
 use clap::Parser;
 
@@ -30,6 +34,7 @@ async fn main() -> ExitCode {
         .init();
 
     let cli = cli::Cli::parse();
+    let as_json = cli.json;
     // Chrome outlives us if we just exit, so every way out ends in `shutdown`.
     let result = tokio::select! {
         result = commands::run(cli.command) => Some(result),
@@ -41,7 +46,12 @@ async fn main() -> ExitCode {
         Some(Ok(output)) => {
             let mut stdout = std::io::stdout().lock();
             // A reader that stops early, such as `head`, is not an error.
-            let _ = writeln!(stdout, "{output}");
+            let _ = match output.text {
+                Some(text) if !as_json && stdout.is_terminal() => {
+                    writeln!(stdout, "{}", text::printable(&text))
+                }
+                _ => writeln!(stdout, "{}", output.json),
+            };
             ExitCode::SUCCESS
         }
         Some(Err(error)) => {
@@ -50,23 +60,29 @@ async fn main() -> ExitCode {
             } else {
                 ("failed", EXIT_FAILED)
             };
-            eprintln!(
-                "{}",
-                serde_json::json!({ "ok": false, "code": code, "error": format!("{error:#}") })
-            );
+            report(as_json, code, &format!("{error:#}"));
             ExitCode::from(exit)
         }
         None => {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "ok": false,
-                    "code": "interrupted",
-                    "error": "interrupted; a confirmed write may already have reached Fagbrev.io"
-                })
+            report(
+                as_json,
+                "interrupted",
+                "interrupted; a confirmed write may already have reached Fagbrev.io",
             );
             ExitCode::from(EXIT_INTERRUPTED)
         }
+    }
+}
+
+/// One line for a person, one JSON object for anything else.
+fn report(as_json: bool, code: &str, error: &str) {
+    if !as_json && std::io::stderr().is_terminal() {
+        eprintln!("error: {}", text::printable(error));
+    } else {
+        eprintln!(
+            "{}",
+            serde_json::json!({ "ok": false, "code": code, "error": error })
+        );
     }
 }
 
