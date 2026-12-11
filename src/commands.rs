@@ -3,13 +3,14 @@
 use std::io::{IsTerminal, Read, Write};
 
 use anyhow::{Context, Result, bail};
+use clap::CommandFactory;
 use serde::Serialize;
 
 use crate::{
     browser,
     cli::{
-        AttachmentsCommand, Command, DocsArgs, DraftsCommand, EntryArgs, ReuseCommand, SourceArgs,
-        TargetArgs, WriteCommand,
+        AttachmentsCommand, Cli, Command, DocsArgs, DraftsCommand, EntryArgs, ReuseCommand,
+        SourceArgs, TargetArgs, WriteCommand,
     },
     context,
     data::{
@@ -19,7 +20,7 @@ use crate::{
         UpdateDocumentationResult,
     },
     drafts::DraftStore,
-    paths, reuse,
+    paths, reuse, text,
 };
 
 const SUBMIT_WARNING: &str = "Preview only; no page was opened. --confirm opens the new-documentation form, which creates a draft on Fagbrev.io even if a later step fails.";
@@ -27,32 +28,39 @@ const UPDATE_WARNING: &str = "Preview only; no page was opened. --confirm saves 
 const DELETE_WARNING: &str = "Preview only; no page was opened. --confirm deletes only a draft that still has this updated_at, and reports unsupported if the page has no delete button.";
 const APPROVAL_WARNING: &str = "Preview only; no page was opened. --confirm clicks Send inn if the document still holds exactly this title, text and goal.";
 
-/// Run a command and return the JSON to print.
-pub async fn run(command: Command) -> Result<String> {
+/// What a command prints: JSON, and for some commands a version for people.
+pub struct Output {
+    pub json: String,
+    pub text: Option<String>,
+}
+
+/// Run a command and return what to print.
+pub async fn run(command: Command) -> Result<Output> {
     match command {
         Command::Login => login().await,
         Command::Logout { yes } => logout(yes),
-        Command::Status => json(&browser::dashboard_overview().await?),
+        Command::Status => show(browser::dashboard_overview().await?, text::dashboard),
         Command::Goals {
             goal,
             delmal,
             all_delmal,
-        } => match (goal, delmal) {
-            (Some(goal), Some(delmal)) => json(&browser::get_delmal(goal, delmal).await?),
-            (Some(goal), None) => json(&browser::competency_goal(goal).await?),
-            (None, _) if all_delmal => json(&browser::list_delmal(None).await?),
-            (None, _) => json(&browser::list_competency_goals().await?),
-        },
-        Command::Tasks { task: Some(task) } => json(&browser::get_half_year_task(task).await?),
-        Command::Tasks { task: None } => json(&browser::list_half_year_tasks().await?),
+            missing,
+        } => goals(goal, delmal, all_delmal, missing).await,
+        Command::Tasks { task: Some(task) } => {
+            show(browser::get_half_year_task(task).await?, text::task)
+        }
+        Command::Tasks { task: None } => show(browser::list_half_year_tasks().await?, |tasks| {
+            text::tasks(tasks)
+        }),
         Command::Docs(args) => docs(args).await,
-        Command::Feedback {
-            id,
-            number: Some(number),
-        } => json(&browser::get_feedback(&id, number).await?),
-        Command::Feedback { id, number: None } => json(&browser::list_feedback(&id).await?),
-        Command::Conversations => json(&browser::list_conversations().await?),
-        Command::Training => json(&browser::list_training_days().await?),
+        Command::Feedback { id, number } => feedback(id, number).await,
+        Command::Conversations => show(browser::list_conversations().await?, |list| {
+            text::conversations(list)
+        }),
+        Command::Training => show(browser::list_training_days().await?, |days| {
+            text::training(days)
+        }),
+        Command::Completions { shell } => completions(shell),
         Command::Attachments(command) => attachments(command).await,
         Command::Context {
             goal,
@@ -75,18 +83,76 @@ pub async fn run(command: Command) -> Result<String> {
     }
 }
 
-fn json<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string_pretty(value).context("could not encode the result")
+fn json<T: Serialize>(value: &T) -> Result<Output> {
+    Ok(Output {
+        json: serde_json::to_string_pretty(value).context("could not encode the result")?,
+        text: None,
+    })
 }
 
-async fn login() -> Result<String> {
+fn show<T: Serialize>(value: T, text: impl Fn(&T) -> String) -> Result<Output> {
+    Ok(Output {
+        text: Some(text(&value)),
+        ..json(&value)?
+    })
+}
+
+async fn goals(
+    goal: Option<u8>,
+    delmal: Option<u16>,
+    all_delmal: bool,
+    missing: bool,
+) -> Result<Output> {
+    match (goal, delmal) {
+        (Some(goal), Some(delmal)) => show(browser::get_delmal(goal, delmal).await?, |item| {
+            text::delmal(std::slice::from_ref(item))
+        }),
+        (Some(goal), None) => show(browser::competency_goal(goal).await?, text::goal),
+        (None, _) if all_delmal => {
+            let mut delmal = browser::list_delmal(None).await?;
+            delmal.retain(|item| !missing || item.status_count == Some(0));
+            show(delmal, |delmal| text::delmal(delmal))
+        }
+        (None, _) => {
+            let mut goals = browser::list_competency_goals().await?;
+            goals.retain(|goal| !missing || goal.status_count == 0);
+            show(goals, |goals| text::goals(goals))
+        }
+    }
+}
+
+async fn feedback(id: Option<String>, number: Option<u32>) -> Result<Output> {
+    match (id, number) {
+        (None, _) => show(browser::list_pending_feedback().await?, |documents| {
+            text::pending_feedback(documents)
+        }),
+        (Some(id), None) => show(browser::list_feedback(&id).await?, |entries| {
+            text::feedback(entries)
+        }),
+        (Some(id), Some(number)) => show(browser::get_feedback(&id, number).await?, |entry| {
+            text::feedback(std::slice::from_ref(entry))
+        }),
+    }
+}
+
+fn completions(shell: clap_complete::Shell) -> Result<Output> {
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "fagbrev", &mut script);
+    let script = String::from_utf8(script).context("the completion script is not UTF-8")?;
+    Ok(Output {
+        text: None,
+        json: script.trim_end().to_string(),
+    })
+}
+
+async fn login() -> Result<Output> {
     eprintln!(
         "Log in to Fagbrev.io in the browser window that opens. Your password stays in that window."
     );
-    json(&browser::login().await?)
+    show(browser::login().await?, text::dashboard)
 }
 
-fn logout(yes: bool) -> Result<String> {
+fn logout(yes: bool) -> Result<Output> {
     let profile = paths::profile_dir()?;
     let removed = profile.exists();
     if removed {
@@ -108,17 +174,17 @@ fn logout(yes: bool) -> Result<String> {
     json(&serde_json::json!({ "removed": removed }))
 }
 
-async fn docs(args: DocsArgs) -> Result<String> {
+async fn docs(args: DocsArgs) -> Result<Output> {
     let Some(id) = args.id else {
-        return json(
-            &browser::list_documentation(args.page, args.size, args.query, args.status).await?,
-        );
+        let page =
+            browser::list_documentation(args.page, args.size, args.query, args.status).await?;
+        return show(page, text::documentation);
     };
     let mut record = browser::get_documentation(&id).await?;
     if !args.html {
         record.content_html = None;
     }
-    json(&record)
+    show(record, text::document)
 }
 
 impl SourceArgs {
@@ -139,7 +205,7 @@ impl SourceArgs {
     }
 }
 
-async fn attachments(command: AttachmentsCommand) -> Result<String> {
+async fn attachments(command: AttachmentsCommand) -> Result<Output> {
     match command {
         AttachmentsCommand::List { source } => {
             json(&browser::list_attachments(source.source()?).await?)
@@ -193,7 +259,7 @@ fn goal_target(goal: u8) -> DocumentationTarget {
     }
 }
 
-async fn reuse(command: ReuseCommand) -> Result<String> {
+async fn reuse(command: ReuseCommand) -> Result<Output> {
     match command {
         ReuseCommand::Find {
             target,
@@ -235,10 +301,10 @@ fn read_content(path: &str) -> Result<String> {
     Ok(content)
 }
 
-async fn drafts(command: DraftsCommand) -> Result<String> {
+async fn drafts(command: DraftsCommand) -> Result<Output> {
     let store = DraftStore::from_app_data()?;
     match command {
-        DraftsCommand::List { limit } => json(&store.list(limit)?),
+        DraftsCommand::List { limit } => show(store.list(limit)?, |drafts| text::drafts(drafts)),
         DraftsCommand::Show { id } => json(&store.get(&id)?),
         DraftsCommand::Save {
             id,
@@ -332,7 +398,7 @@ impl EntryArgs {
     }
 }
 
-async fn write(command: WriteCommand) -> Result<String> {
+async fn write(command: WriteCommand) -> Result<Output> {
     match command {
         WriteCommand::Submit { entry, confirm } => submit(entry, confirm).await,
         WriteCommand::Update {
@@ -352,7 +418,7 @@ async fn write(command: WriteCommand) -> Result<String> {
     }
 }
 
-async fn submit(entry: EntryArgs, confirm: bool) -> Result<String> {
+async fn submit(entry: EntryArgs, confirm: bool) -> Result<Output> {
     let entry = entry.load(DraftStore::from_app_data)?;
     let target = entry.required_target()?;
     let preview = DocumentationWritePreview {
@@ -387,7 +453,7 @@ async fn submit(entry: EntryArgs, confirm: bool) -> Result<String> {
     })
 }
 
-async fn update(id: String, entry: EntryArgs, updated_at: String, confirm: bool) -> Result<String> {
+async fn update(id: String, entry: EntryArgs, updated_at: String, confirm: bool) -> Result<Output> {
     let entry = entry.load(DraftStore::from_app_data)?;
     browser::validate_documentation_id(&id)?;
     if updated_at.trim().is_empty() {
@@ -433,7 +499,7 @@ async fn update(id: String, entry: EntryArgs, updated_at: String, confirm: bool)
     })
 }
 
-async fn delete(id: String, updated_at: String, confirm: bool) -> Result<String> {
+async fn delete(id: String, updated_at: String, confirm: bool) -> Result<Output> {
     browser::validate_documentation_id(&id)?;
     if updated_at.trim().is_empty() {
         bail!("--updated-at is empty");
@@ -458,7 +524,7 @@ async fn delete(id: String, updated_at: String, confirm: bool) -> Result<String>
     )
 }
 
-async fn request_approval(id: String, entry: EntryArgs, confirm: bool) -> Result<String> {
+async fn request_approval(id: String, entry: EntryArgs, confirm: bool) -> Result<Output> {
     let entry = entry.load(DraftStore::from_app_data)?;
     let target = entry.required_target()?;
     browser::validate_documentation_id(&id)?;

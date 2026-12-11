@@ -71,15 +71,17 @@ mod tests {
     use super::{finalize_download, validate_output_path};
     use std::{
         fs,
-        time::{SystemTime, UNIX_EPOCH},
+        sync::atomic::{AtomicU32, Ordering},
     };
 
     fn temp_dir() -> std::path::PathBuf {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("fagbrev-attachments-{suffix}"));
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "fagbrev-attachments-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
         fs::create_dir(&path).expect("create fixture directory");
         path
     }

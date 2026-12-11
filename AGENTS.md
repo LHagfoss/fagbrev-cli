@@ -10,9 +10,11 @@ How the CLI works inside. The README covers using it.
 - `src/browser.rs`: everything that knows what Fagbrev.io looks like.
 - `src/context.rs`, `src/reuse.rs`, `src/drafts.rs`, `src/attachments.rs`: logic
   that mostly needs no browser. `src/data.rs`: the JSON types.
+- `src/text.rs`: what a person at a terminal sees instead of JSON.
 - `tests/cli.rs`: runs the binary with no usable browser.
 
-Stdout carries only the result's JSON. Logs and errors go to stderr.
+Stdout carries only the result: text in a terminal, JSON otherwise or with
+`--json`. Logs and errors go to stderr.
 
 ## The browser
 

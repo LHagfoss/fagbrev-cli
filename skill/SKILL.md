@@ -6,8 +6,8 @@ description: Read and write the user's Fagbrev.io apprenticeship (competency goa
 # fagbrev
 
 `fagbrev` (https://github.com/LHagfoss/fagbrev-cli) reads Fagbrev.io through
-a hidden Chrome with the user's saved login. It prints JSON and takes 2-10
-seconds per read. `--help` on any command lists its flags. Run one at a time: they wait for each other.
+a hidden Chrome with the user's saved login. It prints JSON (add `--json` if you
+get text instead) and takes 2-10 seconds per read. `--help` on any command lists its flags. Run one at a time: they wait for each other.
 
 Errors are `{"ok": false, "code", "error"}` on stderr. On `not_logged_in`
 (exit code 3), ask the user to run `fagbrev login` and log in themselves.
@@ -34,12 +34,12 @@ work, results or dates. Titles and text are Norwegian unless they say otherwise.
 ## Which command answers what
 
 - How am I doing, what is waiting for me: `fagbrev status`.
-- What must I fix: `fagbrev docs --status needs_correction`, then
+- What must I fix: `fagbrev feedback`. One document's feedback:
   `fagbrev feedback ID`.
 - What have I written: `fagbrev docs [--query TEXT]`; one with its text:
   `fagbrev docs ID`.
 - What does a goal ask for: `fagbrev goals 12`. Which goals lack documentation:
-  `fagbrev goals` (`status_count` is 0); per delmål: `fagbrev goals --all-delmal`.
+  `fagbrev goals --missing`; which delmål: `fagbrev goals --all-delmal --missing`.
 - Half-year tasks: `fagbrev tasks`.
 - Next assessment conversation: `fagbrev conversations`.
 - Courses and gatherings: `fagbrev training`.

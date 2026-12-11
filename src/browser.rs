@@ -13,9 +13,10 @@ use crate::attachments::{MAX_ATTACHMENT_BYTES, finalize_download, validate_outpu
 use crate::data::{
     AttachmentDownloadResult, AttachmentList, AttachmentMetadata, AttachmentSource, CompetencyGoal,
     CompetencyGoalDetails, CompetencyGoalReference, Conversation, DashboardOverview,
-    DeleteDocumentationResult, Delmal, DocumentationPage, DocumentationRecord, DocumentationStatus,
-    DocumentationTarget, DocumentationTargetSummary, FeedbackRecord, HalfYearTask,
-    LinkedDocumentationSummary, RequestApprovalResult, TrainingDay, UpcomingItem, WaitingItem,
+    DeleteDocumentationResult, Delmal, DocumentFeedback, DocumentationPage, DocumentationRecord,
+    DocumentationStatus, DocumentationTarget, DocumentationTargetSummary, FeedbackRecord,
+    HalfYearTask, LinkedDocumentationSummary, RequestApprovalResult, TrainingDay, UpcomingItem,
+    WaitingItem,
 };
 use crate::session::{
     self, PAGE_WAIT, PageSnapshot, open_page, wait_for, wait_for_stable, wait_for_text,
@@ -1141,7 +1142,9 @@ pub async fn get_documentation(document_id: &str) -> Result<DocumentationRecord>
 
     let url = format!("{DOCUMENTATION_URL}/{document_id}");
     let page = open_page(&url).await?;
-    wait_for_text(&page, "Sist endret:").await?;
+    wait_for_text(&page, "Sist endret:")
+        .await
+        .with_context(|| format!("could not open document {document_id}; check the ID"))?;
     let _ = click_documentation_expansion(&page, "Vedlegg (").await?;
     let _ = click_documentation_expansion(&page, "Se kompetansemål").await?;
     let actual_url = page.url().await?.unwrap_or_default();
@@ -1286,6 +1289,20 @@ fn verify_saved_documentation(
         bail!("an expected target is required to verify the saved document");
     }
     Ok(())
+}
+
+/// A document ID, given as one or as the link to its page.
+pub fn parse_document_id(value: &str) -> Result<String> {
+    if value.contains('/') {
+        return value
+            .strip_prefix("https://fagbrev.io/l/dokumentasjon/")
+            .map(|id| id.split(['/', '?', '#']).next().unwrap_or_default())
+            .filter(|id| validate_documentation_id(id).is_ok())
+            .map(str::to_string)
+            .context("not a link to a Fagbrev.io document");
+    }
+    validate_documentation_id(value)?;
+    Ok(value.to_string())
 }
 
 fn documentation_id_from_url(url: &str) -> Option<String> {
@@ -2108,6 +2125,27 @@ pub async fn list_feedback(document_id: &str) -> Result<Vec<FeedbackRecord>> {
     Ok(get_documentation(document_id).await?.feedback)
 }
 
+/// The feedback on every document that needs correction.
+pub async fn list_pending_feedback() -> Result<Vec<DocumentFeedback>> {
+    let status = Some(DocumentationStatus::NeedsCorrection);
+    let documents = list_documentation(1, 200, None, status).await?.items;
+    let mut pending = Vec::new();
+    for document in documents {
+        let id = document
+            .id
+            .context("a document in the table has no link to open")?;
+        let record = get_documentation(&id).await?;
+        pending.push(DocumentFeedback {
+            url: record.url.unwrap_or_default(),
+            title: record.title,
+            updated_at: record.updated_at,
+            feedback: record.feedback,
+            id,
+        });
+    }
+    Ok(pending)
+}
+
 pub async fn get_feedback(document_id: &str, ordinal: u32) -> Result<FeedbackRecord> {
     if ordinal == 0 {
         bail!("feedback ordinal must be greater than zero");
@@ -2423,7 +2461,7 @@ mod tests {
         delete_unsupported_result, documentation_detail_settle, documentation_list_url,
         documentation_page_size_for_limit, documentation_record_from_detail,
         documentation_status_from_ui, documentation_table_is_empty, goal_list_is_complete,
-        parse_documentation_rows, parse_feedback, parse_goals_from_page_text,
+        parse_document_id, parse_documentation_rows, parse_feedback, parse_goals_from_page_text,
         parse_half_year_tasks, validate_documentation_target,
     };
     use crate::data::{CompetencyGoalReference, Delmal, DocumentationStatus, DocumentationTarget};
@@ -2515,6 +2553,25 @@ mod tests {
         assert_eq!(documentation_page_size_for_limit(20), 24);
         assert_eq!(documentation_page_size_for_limit(200), 200);
         assert_eq!(documentation_page_size_for_limit(201), 200);
+    }
+
+    #[test]
+    fn documents_can_be_named_by_their_link() {
+        for value in [
+            "doc1",
+            "https://fagbrev.io/l/dokumentasjon/doc1",
+            "https://fagbrev.io/l/dokumentasjon/doc1/rediger?x=1",
+        ] {
+            assert_eq!(parse_document_id(value).unwrap(), "doc1");
+        }
+        for value in [
+            "",
+            "../x",
+            "https://example.com/l/dokumentasjon/doc1",
+            "https://fagbrev.io/l/dokumentasjon/",
+        ] {
+            assert!(parse_document_id(value).is_err(), "{value}");
+        }
     }
 
     #[test]

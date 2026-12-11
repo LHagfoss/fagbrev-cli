@@ -1,6 +1,9 @@
 use clap::{Args, Parser, Subcommand};
 
-use crate::{browser::InspectPage, data::DocumentationStatus};
+use crate::{
+    browser::{InspectPage, parse_document_id},
+    data::DocumentationStatus,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -8,11 +11,19 @@ use crate::{browser::InspectPage, data::DocumentationStatus};
     version,
     about = "Read and write your Fagbrev.io apprenticeship from the terminal",
     long_about = "Read and write your Fagbrev.io apprenticeship from the terminal.\n\n\
-        Every command prints JSON on stdout. Errors are one JSON object on stderr.\n\
+        In a terminal the result is text. Piped, or with --json, it is JSON.\n\
         Commands under `write` only preview until --confirm.",
-    after_help = "Exit codes: 0 ok, 1 failed, 2 wrong usage, 3 not logged in."
+    after_help = "Examples:\n  \
+        fagbrev status                 what is waiting for you\n  \
+        fagbrev feedback               what to correct\n  \
+        fagbrev goals --missing        goals without documentation\n  \
+        fagbrev docs --query docker    search your documentation\n\n\
+        Exit codes: 0 ok, 1 failed, 2 wrong usage, 3 not logged in."
 )]
 pub struct Cli {
+    /// Print JSON in a terminal too
+    #[arg(long, global = true)]
+    pub json: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -40,6 +51,9 @@ pub enum Command {
         /// List the delmål of every goal
         #[arg(long, conflicts_with = "goal")]
         all_delmal: bool,
+        /// Only those without documentation
+        #[arg(long, conflicts_with = "goal")]
+        missing: bool,
     },
     /// List the six half-year tasks, or show one
     Tasks {
@@ -49,10 +63,11 @@ pub enum Command {
     },
     /// List documentation, or show one document
     Docs(DocsArgs),
-    /// Show the feedback on a document
+    /// Show what to correct, or the feedback on one document
     Feedback {
-        /// Document ID
-        id: String,
+        /// Document ID or link; without it, every document that needs correction
+        #[arg(value_parser = parse_document_id)]
+        id: Option<String>,
         /// Show only this entry (1 is the newest)
         number: Option<u32>,
     },
@@ -68,8 +83,8 @@ pub enum Command {
         /// Include this goal and its delmål
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=21))]
         goal: Option<u8>,
-        /// Include this document (repeatable) instead of the newest ones
-        #[arg(long = "doc", value_name = "ID")]
+        /// Include this document (repeatable) instead of the first ones in the list
+        #[arg(long = "doc", value_name = "ID", value_parser = parse_document_id)]
         docs: Vec<String>,
         /// How many documents at most
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
@@ -87,8 +102,15 @@ pub enum Command {
     /// Change documentation on Fagbrev.io (previews until --confirm)
     #[command(subcommand)]
     Write(WriteCommand),
+    /// Print a script that completes commands in your shell
+    Completions {
+        /// Which shell
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Print a page's visible text, for debugging
     Inspect {
+        /// Which page
         #[arg(value_enum, default_value = "dashboard")]
         page: InspectPage,
     },
@@ -96,8 +118,8 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct DocsArgs {
-    /// Document ID
-    #[arg(conflicts_with_all = ["page", "size", "query", "status"])]
+    /// Document ID or link
+    #[arg(value_parser = parse_document_id, conflicts_with_all = ["page", "size", "query", "status"])]
     pub id: Option<String>,
     /// Include the document's HTML
     #[arg(long, requires = "id")]
@@ -147,6 +169,7 @@ pub struct SourceArgs {
     #[arg(
         long,
         value_name = "ID",
+        value_parser = parse_document_id,
         required_unless_present = "goal",
         conflicts_with = "goal"
     )]
@@ -182,7 +205,7 @@ pub enum ReuseCommand {
         #[arg(long)]
         query: Option<String>,
         /// Only look in this document (repeatable)
-        #[arg(long = "doc", value_name = "ID")]
+        #[arg(long = "doc", value_name = "ID", value_parser = parse_document_id)]
         docs: Vec<String>,
         /// Only look in documents with this status
         #[arg(long, value_enum)]
@@ -199,7 +222,7 @@ pub enum ReuseCommand {
         #[arg(long)]
         title: Option<String>,
         /// Include this document as reference (repeatable)
-        #[arg(long = "doc", value_name = "ID")]
+        #[arg(long = "doc", value_name = "ID", value_parser = parse_document_id)]
         docs: Vec<String>,
         /// Notes to put above the template
         #[arg(long)]
@@ -211,11 +234,15 @@ pub enum ReuseCommand {
 pub enum DraftsCommand {
     /// List drafts
     List {
+        /// How many at most
         #[arg(long)]
         limit: Option<u32>,
     },
     /// Show one draft
-    Show { id: String },
+    Show {
+        /// Draft ID
+        id: String,
+    },
     /// Create a draft, or replace one with --id and --version
     Save {
         /// Draft to replace
@@ -224,6 +251,7 @@ pub enum DraftsCommand {
         /// The draft's current version
         #[arg(long, requires = "id")]
         version: Option<u64>,
+        /// Title
         #[arg(long)]
         title: String,
         /// File with the text, or - for stdin
@@ -232,11 +260,14 @@ pub enum DraftsCommand {
         #[command(flatten)]
         target: TargetArgs,
         /// Document the draft builds on (repeatable)
-        #[arg(long = "doc", value_name = "ID")]
+        #[arg(long = "doc", value_name = "ID", value_parser = parse_document_id)]
         docs: Vec<String>,
     },
     /// Delete a draft from this machine
-    Delete { id: String },
+    Delete {
+        /// Draft ID
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -251,7 +282,8 @@ pub enum WriteCommand {
     },
     /// Replace a document's title and text
     Update {
-        /// Document ID
+        /// Document ID or link
+        #[arg(value_parser = parse_document_id)]
         id: String,
         #[command(flatten)]
         entry: EntryArgs,
@@ -264,7 +296,8 @@ pub enum WriteCommand {
     },
     /// Delete a document that is still a draft
     Delete {
-        /// Document ID
+        /// Document ID or link
+        #[arg(value_parser = parse_document_id)]
         id: String,
         /// The document's exact `updated_at` from `fagbrev docs ID`
         #[arg(long, value_name = "TIMESTAMP")]
@@ -275,7 +308,8 @@ pub enum WriteCommand {
     },
     /// Send a document in for approval, if it still holds exactly this
     RequestApproval {
-        /// Document ID
+        /// Document ID or link
+        #[arg(value_parser = parse_document_id)]
         id: String,
         #[command(flatten)]
         entry: EntryArgs,
@@ -292,6 +326,7 @@ pub struct EntryArgs {
     /// Take title, text and goal from this local draft
     #[arg(long, value_name = "ID", conflicts_with_all = ["title", "content_file", "goal"])]
     pub draft: Option<String>,
+    /// Title
     #[arg(long, required_unless_present = "draft")]
     pub title: Option<String>,
     /// File with the text, or - for stdin
@@ -344,6 +379,8 @@ mod tests {
             "attachments list --doc a --delmal 1",
             "attachments list --goal 1 --feedback 1",
             "docs a --query b",
+            "docs ../a",
+            "goals 1 --missing",
             "drafts save --id a --title T --content-file - --goal 1",
             "write submit --draft a --title T",
             "write submit --title T",
