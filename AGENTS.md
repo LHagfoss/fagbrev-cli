@@ -45,6 +45,9 @@ and drafts are in it.
   reads always pass `size`, `p` and `q` (empty clears it). `status` filters.
 - Delmål come from the expanded goal's `Delmål ( N )` list, not from the
   description, which has a similar list of suggestions.
+- Opening one goal on the plan page closes the others. `innerText` skips hidden
+  text, so reads across several goals use `textContent`.
+- An attachment opens in a viewer; its "Last ned" button saves the file.
 - JavaScript in raw strings (`r#"..."#`) takes single backslashes: a doubled
   `\\s` silently matches nothing. A test scans `src/browser.rs` for it.
 
