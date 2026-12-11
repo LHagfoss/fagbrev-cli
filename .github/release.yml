@@ -1,0 +1,23 @@
+changelog:
+    # Labels come from .github/workflows/pr-label.yml.
+    categories:
+        - title: Breaking changes
+          labels: [breaking]
+        - title: Features
+          labels: [feature, enhancement]
+        - title: Fixes
+          labels: [fix, bug]
+        - title: Performance
+          labels: [performance]
+        - title: Refactor
+          labels: [refactor]
+        - title: Documentation
+          labels: [documentation]
+        - title: Tests
+          labels: [test]
+        - title: Build & CI
+          labels: [build, ci]
+        - title: Chores
+          labels: [chore, dependencies]
+        - title: Other changes
+          labels: ["*"]

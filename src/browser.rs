@@ -1,44 +1,38 @@
 use std::{
-    env, fs,
-    io::{self, Write},
+    fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
-use chromiumoxide::{
-    Browser,
-    browser::BrowserConfig,
-    cdp::browser_protocol::{
-        browser::{SetDownloadBehaviorBehavior, SetDownloadBehaviorParams},
-        input::InsertTextParams,
-    },
-};
-use directories::ProjectDirs;
-use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
-use tokio::time::{sleep, timeout};
+use chromiumoxide::{Page, cdp::browser_protocol::input::InsertTextParams};
+use serde::Deserialize;
+use tokio::time::sleep;
 
 use crate::attachments::{MAX_ATTACHMENT_BYTES, finalize_download, validate_output_path};
-
 use crate::data::{
     AttachmentDownloadResult, AttachmentList, AttachmentMetadata, AttachmentSource, CompetencyGoal,
-    CompetencyGoalDetails, CompetencyGoalReference, DashboardOverview, DeleteDocumentationResult,
-    Delmal, DocumentationPage, DocumentationRecord, DocumentationStatus, DocumentationTarget,
-    DocumentationTargetSummary, FeedbackRecord, HalfYearTask, LinkedDocumentationSummary,
-    RequestApprovalResult,
+    CompetencyGoalDetails, CompetencyGoalReference, Conversation, DashboardOverview,
+    DeleteDocumentationResult, Delmal, DocumentationPage, DocumentationRecord, DocumentationStatus,
+    DocumentationTarget, DocumentationTargetSummary, FeedbackRecord, HalfYearTask,
+    LinkedDocumentationSummary, RequestApprovalResult, TrainingDay, UpcomingItem, WaitingItem,
+};
+use crate::session::{
+    self, PAGE_WAIT, PageSnapshot, open_page, page_snapshot, wait_for, wait_for_stable,
+    wait_for_text,
 };
 
 const FAGBREV_URL: &str = "https://fagbrev.io/l";
 const PLAN_URL: &str = "https://fagbrev.io/l/laereplanmal";
 const DOCUMENTATION_URL: &str = "https://fagbrev.io/l/dokumentasjon";
+const CONVERSATIONS_URL: &str = "https://fagbrev.io/l/vurderingssamtaler";
+const TRAINING_DAYS_URL: &str = "https://fagbrev.io/l/opplaeringsdager";
 const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
-const SHARED_BROWSER_IDLE: Duration = Duration::from_secs(10 * 60);
-const SHARED_PAGE_WAIT: Duration = Duration::from_secs(5 * 60);
+/// How long page data must hold still before it is believed.
+const SETTLE: Duration = Duration::from_millis(800);
+const DASHBOARD_EMPTY_SETTLE: Duration = Duration::from_secs(3);
+/// How long an empty table must stay empty before it is believed.
+const EMPTY_SETTLE: Duration = Duration::from_millis(1500);
 const DOCUMENTATION_PAGE_SIZES: [u32; 6] = [6, 12, 18, 24, 100, 200];
 const HALF_YEAR_TASK_TITLES: [&str; 6] = [
     "Etikk, lovverk og yrkesutøvelse",
@@ -48,13 +42,6 @@ const HALF_YEAR_TASK_TITLES: [&str; 6] = [
     "Design, interaksjon og brukerdialog",
     "Minifagprøve",
 ];
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PageSnapshot {
-    title: String,
-    url: String,
-    text: String,
-}
 
 #[derive(Debug, Clone, Deserialize)]
 struct DocumentationRowSnapshot {
@@ -104,7 +91,7 @@ struct FeedbackSnapshot {
     attachments: Vec<AttachmentMetadata>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct HalfYearTaskSnapshot {
     ordinal: u8,
     title: String,
@@ -125,141 +112,234 @@ struct UiMutationResult {
     message: Option<String>,
 }
 
-fn app_dirs() -> Result<ProjectDirs> {
-    ProjectDirs::from("io", "fagbrev", "fagbrev-mcp")
-        .context("could not determine an OS application-data directory")
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct DashboardSnapshot {
+    url: String,
+    text: String,
+    /// The learner's own navigation is on the page, so the login is valid.
+    signed_in: bool,
+    /// `(status query value, number)` from the key-figure links.
+    counts: Vec<(String, u32)>,
+    upcoming: Vec<UpcomingItem>,
+    waiting: Vec<WaitingItem>,
 }
 
-fn profile_dir() -> Result<PathBuf> {
-    Ok(app_dirs()?.data_dir().join("browser-profile"))
+const DASHBOARD_JS: &str = r#"() => {
+    const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+    const widget = key => document.querySelector(`[data-key="${key}"]`);
+    const links = Array.from(document.querySelectorAll('a[href^="/l/dokumentasjon?status="]'));
+    const counts = links.map(link => {
+        const status = new URL(link.getAttribute('href'), window.location.href).searchParams.get('status');
+        const number = normalize(link.innerText).match(/^(\d+)\b/);
+        return status && number ? [status, Number(number[1])] : null;
+    }).filter(Boolean);
+    const upcoming = Array.from(widget('laerling-kommende')?.querySelectorAll('[role="button"]') || []).map(item => {
+        const lines = Array.from(item.querySelectorAll('.truncate')).map(line => normalize(line.innerText));
+        return { title: lines[0] || null, when: lines[1] || null };
+    }).filter(item => item.title);
+    const waiting = Array.from(widget('laerling-venter')?.querySelectorAll('a[href^="/l/"]') || []).map(link => ({
+        text: (link.innerText || '').split('\n').map(normalize).filter(Boolean).join(' · '),
+        url: link.href
+    })).filter(item => item.text);
+    return {
+        url: window.location.href,
+        text: document.body ? document.body.innerText : '',
+        signed_in: /^\/l(\/|$)/.test(window.location.pathname) && !!document.querySelector('a[href="/l/dokumentasjon"]'),
+        counts, upcoming, waiting
+    };
+}"#;
+
+fn progress_percent(text: &str) -> Option<u8> {
+    let (before, _) = text.split_once('%')?;
+    let digits = before
+        .trim_end()
+        .rsplit(|character: char| !character.is_ascii_digit())
+        .next()?;
+    digits.parse().ok().filter(|percent| *percent <= 100)
 }
 
-fn print_json<T: Serialize>(value: &T) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
-}
-
-fn browser_config(headful: bool) -> Result<BrowserConfig> {
-    let profile = profile_dir()?;
-    std::fs::create_dir_all(&profile)
-        .with_context(|| format!("could not create browser profile at {}", profile.display()))?;
-
-    let mut builder = BrowserConfig::builder()
-        .user_data_dir(profile)
-        .port(0)
-        .window_size(1280, 900)
-        .args([
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-        ]);
-
-    if let Ok(executable) = env::var("FAGBREV_BROWSER_EXECUTABLE") {
-        builder = builder.chrome_executable(executable);
-    }
-
-    if headful {
-        builder = builder.with_head();
-    }
-
-    builder
-        .build()
-        .map_err(|error| anyhow::anyhow!("could not build Chromium configuration: {error}"))
-}
-
-async fn launch(headful: bool) -> Result<(Browser, chromiumoxide::Handler)> {
-    if let Ok(cdp_url) = env::var("FAGBREV_CDP_URL") {
-        if cdp_url.trim().is_empty() {
-            bail!("FAGBREV_CDP_URL is set but empty");
-        }
-        tracing::info!(%cdp_url, "attaching to an existing browser over CDP");
-        return Browser::connect(cdp_url).await.map_err(Into::into);
-    }
-
-    Browser::launch(browser_config(headful)?)
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "could not launch Chromium: {error}. Install Chrome/Chromium or set FAGBREV_CDP_URL to an existing browser's WebSocket URL"
-            )
-        })
-}
-
-async fn page_snapshot(page: &chromiumoxide::Page) -> Result<PageSnapshot> {
-    let title = page.get_title().await?.unwrap_or_default();
-    let url = page.url().await?.unwrap_or_default();
-    let text: String = page
-        .evaluate("() => document.body ? document.body.innerText : ''")
-        .await?
-        .into_value()?;
-
-    Ok(PageSnapshot { title, url, text })
-}
-
-async fn wait_for_text(page: &chromiumoxide::Page, needle: &str) -> Result<PageSnapshot> {
-    let mut snapshot = page_snapshot(page).await?;
-    for _ in 0..20 {
-        if snapshot.text.contains(needle) {
-            return Ok(snapshot);
-        }
-        sleep(Duration::from_millis(500)).await;
-        snapshot = page_snapshot(page).await?;
-    }
-    Ok(snapshot)
-}
-
-fn is_authenticated(snapshot: &PageSnapshot) -> bool {
-    let text = snapshot.text.to_lowercase();
-    let url = snapshot.url.to_lowercase();
-    (url.contains("fagbrev.io/l") || url.contains("fagbrev.io/"))
-        && (text.contains("velkommen") || text.contains("opplæringsplan"))
-        && !text.contains("telefon eller e-post")
-}
-
-fn number_after(text: &str, marker: &str) -> Option<u32> {
-    let words = text.split_whitespace().collect::<Vec<_>>();
-    let index = words
-        .iter()
-        .position(|word| word.trim_matches(|c: char| !c.is_alphabetic()) == marker)?;
-    words
-        .get(index + 1)?
-        .trim_matches(|c: char| !c.is_ascii_digit())
-        .parse()
-        .ok()
-}
-
-fn number_before_phrase(text: &str, phrase: &str) -> Option<u32> {
-    let words = text.split_whitespace().collect::<Vec<_>>();
-    let phrase_words = phrase.split_whitespace().collect::<Vec<_>>();
-    let start = words
-        .windows(phrase_words.len())
-        .position(|window| window == phrase_words)?;
-    words
-        .get(start.checked_sub(1)?)?
-        .trim_matches(|c: char| !c.is_ascii_digit())
-        .parse()
-        .ok()
-}
-
-fn dashboard_overview_from_snapshot(snapshot: PageSnapshot) -> DashboardOverview {
+fn dashboard_overview_from_snapshot(snapshot: DashboardSnapshot) -> DashboardOverview {
+    let count = |status: &str| {
+        snapshot
+            .counts
+            .iter()
+            .find(|(name, _)| name == status)
+            .map(|(_, number)| *number)
+    };
     DashboardOverview {
-        authenticated: is_authenticated(&snapshot),
-        page_title: snapshot.title,
+        progress_percent: progress_percent(&snapshot.text),
+        needs_correction: count("Må rettes"),
+        in_review: count("Sendt"),
+        approved: count("Godkjent"),
+        upcoming: snapshot.upcoming,
+        waiting: snapshot.waiting,
         url: snapshot.url,
-        progress_percent: number_after(&snapshot.text, "fullført")
-            .and_then(|value| u8::try_from(value).ok()),
-        documentations_written: number_after(&snapshot.text, "skrevet"),
-        assessment_conversations: number_after(&snapshot.text, "hatt"),
-        documentations_needing_correction: number_before_phrase(
-            &snapshot.text,
-            "Dokumentasjoner som må rettes",
-        ),
-        documentations_to_review: number_before_phrase(
-            &snapshot.text,
-            "Dokumentasjoner til vurdering",
-        ),
-        approved_documentations: number_before_phrase(&snapshot.text, "Godkjente dokumentasjoner"),
     }
+}
+
+/// How long this dashboard must hold before it is believed. The key figures
+/// start at 0 and the lists start empty, which can also be the real answer.
+fn dashboard_settle(snapshot: &DashboardSnapshot) -> Option<Duration> {
+    if !snapshot.signed_in {
+        return None;
+    }
+    let loaded = snapshot.counts.iter().any(|(_, number)| *number > 0)
+        && !snapshot.upcoming.is_empty()
+        && !snapshot.waiting.is_empty();
+    Some(if loaded {
+        SETTLE
+    } else {
+        DASHBOARD_EMPTY_SETTLE
+    })
+}
+
+async fn read_dashboard(page: &Page) -> Result<DashboardOverview> {
+    let snapshot = wait_for_stable(
+        page,
+        "the dashboard",
+        PAGE_WAIT,
+        DASHBOARD_JS,
+        dashboard_settle,
+    )
+    .await?;
+    Ok(dashboard_overview_from_snapshot(snapshot))
+}
+
+pub async fn dashboard_overview() -> Result<DashboardOverview> {
+    read_dashboard(&open_page(FAGBREV_URL).await?).await
+}
+
+/// Let the user log in in a visible window, then keep the saved profile.
+pub async fn login() -> Result<DashboardOverview> {
+    let page = session::open_window(FAGBREV_URL).await?;
+    let deadline = Instant::now() + LOGIN_WAIT;
+    let mut failures = 0;
+    loop {
+        match page.evaluate(DASHBOARD_JS).await {
+            Ok(value) => {
+                failures = 0;
+                if value
+                    .into_value::<DashboardSnapshot>()
+                    .is_ok_and(|snapshot| snapshot.signed_in)
+                {
+                    break;
+                }
+            }
+            Err(_) => failures += 1,
+        }
+        if failures >= 10 {
+            bail!("the login window was closed before the login finished");
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for login; the browser profile was kept");
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    let overview = read_dashboard(&page).await?;
+    // Let Chrome write the new session to the profile before it is closed.
+    sleep(Duration::from_secs(1)).await;
+    Ok(overview)
+}
+
+/// Pages `inspect` may open. A fixed list, so it can never open the
+/// new-documentation form or start an assessment conversation.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum InspectPage {
+    Dashboard,
+    Plan,
+    Docs,
+    Conversations,
+    Training,
+}
+
+pub async fn inspect(target: InspectPage) -> Result<PageSnapshot> {
+    let page = open_page(match target {
+        InspectPage::Dashboard => FAGBREV_URL,
+        InspectPage::Plan => PLAN_URL,
+        InspectPage::Docs => DOCUMENTATION_URL,
+        InspectPage::Conversations => CONVERSATIONS_URL,
+        InspectPage::Training => TRAINING_DAYS_URL,
+    })
+    .await?;
+    wait_for_stable(
+        &page,
+        "page text",
+        PAGE_WAIT,
+        session::SNAPSHOT_JS,
+        |snapshot: &PageSnapshot| (snapshot.text.len() > 40).then_some(Duration::from_millis(1500)),
+    )
+    .await
+}
+
+/// Lists that are `null` until their page is there, and empty until it loads.
+fn list_settle<T>(list: &Option<Vec<T>>) -> Option<Duration> {
+    let list = list.as_ref()?;
+    Some(if list.is_empty() {
+        EMPTY_SETTLE
+    } else {
+        SETTLE
+    })
+}
+
+pub async fn list_conversations() -> Result<Vec<Conversation>> {
+    let page = open_page(CONVERSATIONS_URL).await?;
+    wait_for_stable(
+        &page,
+        "the assessment conversations",
+        PAGE_WAIT,
+        // Only reads: the links here start or prepare a conversation.
+        r#"() => {
+            const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+            const main = document.querySelector('main');
+            if (!main || normalize(main.querySelector('h1')?.innerText) !== 'Samtaler') return null;
+            const cards = Array.from(main.querySelectorAll('section')).filter(card => card.querySelector('a[href^="/l/vurderingssamtaler/"]'));
+            return cards.map(card => {
+                const href = card.querySelector('a[href^="/l/vurderingssamtaler/"]').getAttribute('href');
+                let group = card, heading = null;
+                while (group && group !== main && !heading) {
+                    group = group.parentElement;
+                    heading = group?.querySelector('h2');
+                }
+                const smalls = Array.from(card.querySelectorAll('small'));
+                const when = smalls.find(small => /\bkl\.\s*\d/.test(normalize(small.innerText)));
+                return {
+                    id: href.split('/')[3].split('?')[0],
+                    title: normalize(card.querySelector('p')?.innerText) || null,
+                    upcoming: normalize(heading?.innerText).startsWith('Kommende'),
+                    when: normalize(when?.innerText) || null,
+                    labels: smalls.filter(small => small !== when).map(small => normalize(small.innerText)).filter(Boolean)
+                };
+            });
+        }"#,
+        list_settle::<Conversation>,
+    )
+    .await
+    .map(Option::unwrap_or_default)
+}
+
+pub async fn list_training_days() -> Result<Vec<TrainingDay>> {
+    let page = open_page(TRAINING_DAYS_URL).await?;
+    wait_for_stable(
+        &page,
+        "the training days",
+        PAGE_WAIT,
+        r#"() => {
+            const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+            const main = document.querySelector('main');
+            if (!main || !normalize(main.innerText)) return null;
+            return Array.from(main.querySelectorAll('table')).flatMap(table => {
+                const columns = Array.from(table.querySelectorAll('th')).map(cell => normalize(cell.innerText).toLowerCase());
+                const heading = normalize(table.closest('.vcard')?.parentElement?.querySelector('h3')?.innerText) || null;
+                return Array.from(table.querySelectorAll('tbody tr')).map(row => {
+                    const cell = name => normalize(row.querySelectorAll('td')[columns.indexOf(name)]?.innerText) || null;
+                    return { title: cell('navn'), when: cell('tidspunkt'), status: cell('status'), section: heading };
+                }).filter(day => day.title);
+            });
+        }"#,
+        list_settle::<TrainingDay>,
+    )
+    .await
+    .map(Option::unwrap_or_default)
 }
 
 fn documentation_status_from_ui(
@@ -456,234 +536,27 @@ fn documentation_record_from_detail(
     }
 }
 
-/// The browser behind one tool call. One-shot CLI commands own their browser;
-/// the MCP servers share one headless browser and only close their own page.
-enum BrowserHandle {
-    Owned(Box<Browser>),
-    Shared {
-        browser: Arc<Browser>,
-        page: chromiumoxide::Page,
-        _turn: tokio::sync::MutexGuard<'static, ()>,
-    },
+async fn plan_page() -> Result<Page> {
+    let page = open_page(PLAN_URL).await?;
+    wait_for_text(&page, "KOMPETANSEMÅL").await?;
+    Ok(page)
 }
 
-impl std::ops::Deref for BrowserHandle {
-    type Target = Browser;
-
-    fn deref(&self) -> &Browser {
-        match self {
-            Self::Owned(browser) => browser,
-            Self::Shared { browser, .. } => browser,
-        }
-    }
+async fn half_year_page() -> Result<Page> {
+    let page = plan_page().await?;
+    let _: bool = wait_for(
+        &page,
+        "the half-year assignments tab",
+        PAGE_WAIT,
+        r#"() => { const tab = Array.from(document.querySelectorAll('[role="tab"], button')).find(element => (element.textContent || '').replace(/\s+/g, ' ').toLowerCase().includes('halvårsoppgaver')); if (!tab) return false; if (tab.getAttribute('aria-selected') !== 'true') tab.click(); return true; }"#,
+        |found| *found,
+    )
+    .await?;
+    wait_for_text(&page, "Minifagprøve").await?;
+    Ok(page)
 }
 
-type Session = (
-    BrowserHandle,
-    Option<tokio::task::JoinHandle<()>>,
-    chromiumoxide::Page,
-    bool,
-);
-
-struct SharedBrowser {
-    browser: Arc<Browser>,
-    handler_task: tokio::task::JoinHandle<()>,
-    last_used: Instant,
-}
-
-static SHARED_BROWSER_ENABLED: AtomicBool = AtomicBool::new(false);
-static SHARED_BROWSER: tokio::sync::Mutex<Option<SharedBrowser>> =
-    tokio::sync::Mutex::const_new(None);
-/// One shared-browser page at a time: Chrome throttles background tabs so
-/// hard that parallel tool calls took minutes instead of seconds.
-static SHARED_PAGE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-// Serialize complete write workflows, including their separate read-back calls.
-// This cannot prevent concurrent changes made outside this server process.
-static DOCUMENTATION_WRITE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Reuse one headless browser for every tool call in this process.
-///
-/// Launching Chrome per call dominated tool latency, and parallel calls each
-/// tried to lock the same profile. The browser is closed after
-/// `SHARED_BROWSER_IDLE` without calls and relaunched on demand.
-pub fn enable_shared_browser() {
-    if SHARED_BROWSER_ENABLED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    tokio::spawn(async {
-        loop {
-            sleep(Duration::from_secs(60)).await;
-            let mut guard = SHARED_BROWSER.lock().await;
-            let idle = guard.as_ref().is_some_and(|shared| {
-                shared.last_used.elapsed() >= SHARED_BROWSER_IDLE
-                    && Arc::strong_count(&shared.browser) == 1
-            });
-            if idle && let Some(shared) = guard.take() {
-                close_shared_browser(shared).await;
-            }
-        }
-    });
-}
-
-pub async fn shutdown_shared_browser() {
-    if let Some(shared) = SHARED_BROWSER.lock().await.take() {
-        close_shared_browser(shared).await;
-    }
-}
-
-async fn close_shared_browser(shared: SharedBrowser) {
-    if let Ok(mut browser) = Arc::try_unwrap(shared.browser) {
-        let _ = browser.close().await;
-        let _ = browser.wait().await;
-    }
-    shared.handler_task.abort();
-}
-
-fn spawn_handler(mut handler: chromiumoxide::Handler) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(event) = handler.next().await {
-            if let Err(error) = event {
-                tracing::debug!(%error, "browser handler stopped");
-                break;
-            }
-        }
-    })
-}
-
-async fn shared_browser() -> Result<Arc<Browser>> {
-    let mut guard = SHARED_BROWSER.lock().await;
-    if let Some(shared) = guard.as_mut()
-        && !shared.handler_task.is_finished()
-        && shared.browser.version().await.is_ok()
-    {
-        shared.last_used = Instant::now();
-        return Ok(shared.browser.clone());
-    }
-    if let Some(stale) = guard.take() {
-        close_shared_browser(stale).await;
-    }
-    let (browser, handler) = launch(false).await?;
-    let browser = Arc::new(browser);
-    *guard = Some(SharedBrowser {
-        browser: browser.clone(),
-        handler_task: spawn_handler(handler),
-        last_used: Instant::now(),
-    });
-    Ok(browser)
-}
-
-async fn open_dashboard(headful: bool) -> Result<Session> {
-    open_session(headful, FAGBREV_URL).await
-}
-
-/// Open a page directly at `url`. With an attached CDP browser the current
-/// page is reused and navigated instead.
-async fn open_page(url: &str) -> Result<Session> {
-    let session = open_session(false, url).await?;
-    if env::var_os("FAGBREV_CDP_URL").is_some() {
-        session.2.goto(url).await?;
-    }
-    Ok(session)
-}
-
-async fn open_session(headful: bool, url: &str) -> Result<Session> {
-    let owns_browser = env::var_os("FAGBREV_CDP_URL").is_none();
-    if owns_browser && !headful && SHARED_BROWSER_ENABLED.load(Ordering::SeqCst) {
-        let turn = timeout(SHARED_PAGE_WAIT, SHARED_PAGE_TURN.lock())
-            .await
-            .context("timed out waiting for another Fagbrev browser call to finish")?;
-        let browser = shared_browser().await?;
-        // An interrupted call may have released the turn without closing its
-        // page. No other shared call can use these tabs while we hold the turn.
-        for stale_page in browser.pages().await? {
-            stale_page
-                .close()
-                .await
-                .context("could not close a stale Fagbrev browser page")?;
-        }
-        let page = browser.new_page(url).await?;
-        return Ok((
-            BrowserHandle::Shared {
-                browser,
-                page: page.clone(),
-                _turn: turn,
-            },
-            None,
-            page,
-            false,
-        ));
-    }
-
-    let (mut browser, handler) = launch(headful).await?;
-    let handler_task = Some(spawn_handler(handler));
-    let page = if owns_browser {
-        browser.new_page(url).await?
-    } else {
-        browser.fetch_targets().await?;
-        sleep(Duration::from_millis(250)).await;
-        let mut pages = browser.pages().await?;
-        if let Some(page) = pages.pop() {
-            page
-        } else {
-            bail!("connected browser has no open pages")
-        }
-    };
-    Ok((
-        BrowserHandle::Owned(Box::new(browser)),
-        handler_task,
-        page,
-        owns_browser,
-    ))
-}
-
-async fn plan_page(headful: bool) -> Result<Session> {
-    let session = open_session(headful, PLAN_URL).await?;
-    if env::var_os("FAGBREV_CDP_URL").is_none() {
-        let snapshot = wait_for_text(&session.2, "KOMPETANSEMÅL").await?;
-        if !snapshot.text.contains("KOMPETANSEMÅL") {
-            finish(session.0, session.1, session.3).await?;
-            bail!("the competency-goal tab did not finish loading");
-        }
-    } else if !session
-        .2
-        .url()
-        .await?
-        .unwrap_or_default()
-        .contains("/l/laereplanmal")
-    {
-        bail!("attached browser is not on the læreplan page; navigate there first");
-    }
-    Ok(session)
-}
-
-async fn half_year_page(headful: bool) -> Result<Session> {
-    let session = plan_page(headful).await?;
-    wait_for_text(&session.2, "HALVÅRSOPPGAVER").await?;
-    let selected = session
-        .2
-        .evaluate(
-            "() => { const tab = Array.from(document.querySelectorAll('[role=\"tab\"], button')).find(element => (element.textContent || '').replace(/\\s+/g, ' ').toLowerCase().includes('halvårsoppgaver')); if (!tab) return false; if (tab.getAttribute('aria-selected') !== 'true') tab.click(); return true; }",
-        )
-        .await?
-        .into_value::<bool>()?;
-    if !selected {
-        let current = page_snapshot(&session.2).await?;
-        finish(session.0, session.1, session.3).await?;
-        bail!(
-            "could not find the half-year assignments tab on {} ({})",
-            current.url,
-            current.title
-        );
-    }
-    let snapshot = wait_for_text(&session.2, "Minifagprøve").await?;
-    if !snapshot.text.contains("Minifagprøve") {
-        finish(session.0, session.1, session.3).await?;
-        bail!("the half-year assignments tab did not finish loading");
-    }
-    Ok(session)
-}
-
-async fn half_year_tasks_snapshot(page: &chromiumoxide::Page) -> Result<Vec<HalfYearTaskSnapshot>> {
+async fn half_year_tasks_snapshot(page: &Page) -> Result<Vec<HalfYearTaskSnapshot>> {
     let titles = serde_json::to_string(&HALF_YEAR_TASK_TITLES)?;
     page.evaluate(format!(
         r#"() => {{
@@ -703,8 +576,7 @@ async fn half_year_tasks_snapshot(page: &chromiumoxide::Page) -> Result<Vec<Half
     ))
     .await?
     .into_value::<bool>()?;
-    sleep(Duration::from_millis(400)).await;
-    page.evaluate(format!(
+    let script = format!(
         r#"() => {{
             const titles = {titles};
             const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
@@ -733,7 +605,7 @@ async fn half_year_tasks_snapshot(page: &chromiumoxide::Page) -> Result<Vec<Half
                 return {{
                     ordinal: index + 1,
                     title,
-                    task_text: editor?.innerText?.trim() || null,
+                    task_text: editor?.innerText?.replace(/\n\s*\n+/g, '\n').trim() || null,
                     status_label: null,
                     status_icon: statusIcon?.getAttribute('data-name') || statusIcon?.getAttribute('data-type') || null,
                     status_color: null,
@@ -742,10 +614,21 @@ async fn half_year_tasks_snapshot(page: &chromiumoxide::Page) -> Result<Vec<Half
                 }};
             }}).filter(Boolean);
         }}"#
-    ))
-    .await?
-    .into_value()
-    .map_err(Into::into)
+    );
+    wait_for_stable(
+        page,
+        "the half-year assignments",
+        PAGE_WAIT,
+        &script,
+        |tasks: &Vec<HalfYearTaskSnapshot>| {
+            if tasks.len() < HALF_YEAR_TASK_TITLES.len() {
+                return None;
+            }
+            let loaded = tasks.iter().all(|task| task.task_text.is_some());
+            Some(if loaded { SETTLE } else { EMPTY_SETTLE })
+        },
+    )
+    .await
 }
 
 fn parse_goals_from_page_text(text: &str) -> Vec<CompetencyGoal> {
@@ -972,7 +855,7 @@ fn is_delmal_list_heading(line: &str) -> bool {
 }
 
 async fn competency_goal_attachment_snapshot(
-    page: &chromiumoxide::Page,
+    page: &Page,
     goal_number: u8,
     delmal_title: Option<&str>,
 ) -> Result<Vec<AttachmentMetadata>> {
@@ -1016,11 +899,10 @@ async fn competency_goal_attachment_snapshot(
 /// Clicking "Skriv ny dokumentasjon" creates a blank draft and routes to its
 /// editor. The returned draft ID lets callers report that draft instead of
 /// silently leaving an untitled entry behind when a later step fails.
-async fn documentation_picker_page() -> Result<(Session, Option<String>)> {
-    let session = open_page(DOCUMENTATION_URL).await?;
-    let page = &session.2;
+async fn documentation_picker_page() -> Result<(Page, Option<String>)> {
+    let page = open_page(DOCUMENTATION_URL).await?;
     let opened = async {
-        wait_for_text(page, "Skriv ny dokumentasjon").await?;
+        wait_for_text(&page, "Skriv ny dokumentasjon").await?;
         page.evaluate(
             "() => { const button = Array.from(document.querySelectorAll('button')).find(button => (button.textContent || '').includes('Skriv ny dokumentasjon')); if (!button) return false; button.click(); return true; }",
         )
@@ -1032,11 +914,9 @@ async fn documentation_picker_page() -> Result<(Session, Option<String>)> {
     match opened {
         Ok(true) => {}
         Ok(false) => {
-            finish(session.0, session.1, session.3).await?;
             bail!("could not open the new documentation form");
         }
         Err(error) => {
-            let _ = finish(session.0, session.1, session.3).await;
             return Err(with_blank_draft_hint(error, None));
         }
     }
@@ -1046,7 +926,6 @@ async fn documentation_picker_page() -> Result<(Session, Option<String>)> {
         let url = match page.url().await {
             Ok(url) => url.unwrap_or_default(),
             Err(error) => {
-                let _ = finish(session.0, session.1, session.3).await;
                 return Err(with_blank_draft_hint(error.into(), None));
             }
         };
@@ -1058,31 +937,30 @@ async fn documentation_picker_page() -> Result<(Session, Option<String>)> {
     }
 
     let ready = async {
-        wait_for_edit_form(page).await?;
-        wait_for_target_picker(page).await
+        wait_for_edit_form(&page).await?;
+        wait_for_target_picker(&page).await
     }
     .await;
     if let Err(error) = ready {
-        finish(session.0, session.1, session.3).await?;
         return Err(with_blank_draft_hint(error, draft_id.as_deref()));
     }
-    Ok((session, draft_id))
+    Ok((page, draft_id))
 }
 
 fn with_blank_draft_hint(error: anyhow::Error, draft_id: Option<&str>) -> anyhow::Error {
     match draft_id {
         Some(id) => error.context(format!(
-            "document {id} ({DOCUMENTATION_URL}/{id}) was created or may have been saved, but the operation is unconfirmed; inspect this ID and use update_documentation if needed, rather than creating another document"
+            "document {id} ({DOCUMENTATION_URL}/{id}) was created or may have been saved, but the operation is unconfirmed; inspect this ID and use `fagbrev write update` if needed, rather than creating another document"
         )),
         None => error.context(
-            "opening the form may have created a blank \"Ingen tittel\" draft; check get_documentation before submitting again",
+            "opening the form may have created a blank \"Ingen tittel\" draft; check `fagbrev docs` before submitting again",
         ),
     }
 }
 
 /// Wait until every numbered competency goal is rendered as a picker label,
 /// then reveal the delmål hidden behind "Vis N til" buttons.
-async fn wait_for_target_picker(page: &chromiumoxide::Page) -> Result<()> {
+async fn wait_for_target_picker(page: &Page) -> Result<()> {
     let mut goal_labels = 0;
     for _ in 0..40 {
         goal_labels = page
@@ -1115,7 +993,7 @@ async fn wait_for_target_picker(page: &chromiumoxide::Page) -> Result<()> {
     bail!("the documentation target picker kept showing \"Vis N til\" buttons")
 }
 
-async fn click_documentation_expansion(page: &chromiumoxide::Page, prefix: &str) -> Result<bool> {
+async fn click_documentation_expansion(page: &Page, prefix: &str) -> Result<bool> {
     let prefix = serde_json::to_string(prefix)?;
     page.evaluate(format!(
         "() => {{ const button = Array.from(document.querySelectorAll('button')).find(button => (button.textContent || '').trim().startsWith({prefix})); if (!button) return false; button.click(); return true; }}"
@@ -1125,9 +1003,7 @@ async fn click_documentation_expansion(page: &chromiumoxide::Page, prefix: &str)
     .map_err(Into::into)
 }
 
-async fn documentation_list_snapshot(
-    page: &chromiumoxide::Page,
-) -> Result<DocumentationListSnapshot> {
+async fn documentation_list_snapshot(page: &Page) -> Result<DocumentationListSnapshot> {
     page.evaluate(
         r#"() => {
             const rows = Array.from(document.querySelectorAll('table tr'))
@@ -1140,7 +1016,7 @@ async fn documentation_list_snapshot(
                     const statusContainer = cells[0]?.querySelector('[class*="bg-"]');
                     return {
                         id: match ? match[1] : null,
-                        url: href,
+                        url: href ? new URL(href, window.location.href).href : null,
                         title: cells[1]?.innerText.trim() || null,
                         updated_at: cells[2]?.innerText.trim() || null,
                         status_icon: icon?.getAttribute('data-name') || icon?.getAttribute('data-type') || null,
@@ -1161,43 +1037,42 @@ async fn documentation_list_snapshot(
     .map_err(Into::into)
 }
 
-fn documentation_table_is_rendered(readiness: &DocumentationTableReadiness) -> bool {
-    if !readiness.has_table || readiness.linked_rows > 0 {
-        return readiness.has_table;
+/// Whether the table shows rows, or `Some(true)` when it says it has none.
+fn documentation_table_is_empty(readiness: &DocumentationTableReadiness) -> Option<bool> {
+    if !readiness.has_table {
+        return None;
     }
-
+    if readiness.linked_rows > 0 {
+        return Some(false);
+    }
     let lower = readiness.body_text.to_lowercase();
-    let has_total = lower
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .any(|pair| pair[0] == "av" && pair[1].parse::<u32>().is_ok());
-    let has_empty_state = ["ingen data", "ingen dokumentasjoner", "ingen treff"]
+    ["ingen data", "ingen dokumentasjoner", "ingen treff"]
         .iter()
-        .any(|marker| lower.contains(marker));
-
-    has_total || has_empty_state
+        .any(|marker| lower.contains(marker))
+        .then_some(true)
 }
 
-async fn wait_for_documentation_rows(page: &chromiumoxide::Page) -> Result<()> {
-    for _ in 0..20 {
-        let readiness: DocumentationTableReadiness = page
-            .evaluate(
-                "() => ({ has_table: !!document.querySelector('table'), linked_rows: document.querySelectorAll('table a[href^=\"/l/dokumentasjon/\"]').length, body_text: document.body?.innerText || '' })",
-            )
-            .await?
-            .into_value()?;
-        if documentation_table_is_rendered(&readiness) {
-            return Ok(());
-        }
-        sleep(Duration::from_millis(250)).await;
-    }
-    bail!("documentation table did not finish loading")
+async fn wait_for_documentation_rows(page: &Page) -> Result<()> {
+    let mut empty_since = None;
+    let _: DocumentationTableReadiness = wait_for(
+        page,
+        "the documentation table",
+        PAGE_WAIT,
+        "() => ({ has_table: !!document.querySelector('table'), linked_rows: document.querySelectorAll('table a[href^=\"/l/dokumentasjon/\"]').length, body_text: document.body?.innerText || '' })",
+        |readiness| match documentation_table_is_empty(readiness) {
+            Some(false) => true,
+            // The table says it is empty while it is still loading too.
+            Some(true) => {
+                empty_since.get_or_insert_with(Instant::now).elapsed() >= EMPTY_SETTLE
+            }
+            None => false,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
-async fn documentation_detail_snapshot(
-    page: &chromiumoxide::Page,
-) -> Result<DocumentationDetailSnapshot> {
+async fn documentation_detail_snapshot(page: &Page) -> Result<DocumentationDetailSnapshot> {
     page.evaluate(
         r#"() => {
             const main = document.querySelector('main');
@@ -1273,7 +1148,7 @@ async fn documentation_detail_snapshot(
     .map_err(Into::into)
 }
 
-async fn wait_for_feedback_section(page: &chromiumoxide::Page) -> Result<()> {
+async fn wait_for_feedback_section(page: &Page) -> Result<()> {
     for _ in 0..20 {
         let rendered: bool = page
             .evaluate(
@@ -1289,10 +1164,9 @@ async fn wait_for_feedback_section(page: &chromiumoxide::Page) -> Result<()> {
     Ok(())
 }
 
-fn documentation_list_url(page_number: u32, page_size: u32, query: Option<&str>) -> String {
-    let query = query.map(str::trim).unwrap_or_default();
+fn percent_encode(value: &str) -> String {
     let mut encoded = String::new();
-    for byte in query.bytes() {
+    for byte in value.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 encoded.push(byte as char)
@@ -1300,7 +1174,33 @@ fn documentation_list_url(page_number: u32, page_size: u32, query: Option<&str>)
             _ => encoded.push_str(&format!("%{byte:02X}")),
         }
     }
-    format!("{DOCUMENTATION_URL}?size={page_size}&p={page_number}&q={encoded}")
+    encoded
+}
+
+/// The value the table's own `?status=` filter uses.
+fn status_filter(status: DocumentationStatus) -> Result<&'static str> {
+    Ok(match status {
+        DocumentationStatus::Draft => "Kladd",
+        DocumentationStatus::NeedsCorrection => "Må rettes",
+        DocumentationStatus::Approved => "Godkjent",
+        DocumentationStatus::Submitted | DocumentationStatus::InReview => "Sendt",
+        DocumentationStatus::Rejected => "Avvist",
+        DocumentationStatus::Unknown => bail!("cannot filter on an unknown status"),
+    })
+}
+
+fn documentation_list_url(
+    page_number: u32,
+    page_size: u32,
+    query: Option<&str>,
+    status: Option<&str>,
+) -> String {
+    let query = percent_encode(query.map(str::trim).unwrap_or_default());
+    let mut url = format!("{DOCUMENTATION_URL}?size={page_size}&p={page_number}&q={query}");
+    if let Some(status) = status {
+        url.push_str(&format!("&status={}", percent_encode(status)));
+    }
+    url
 }
 
 pub async fn list_documentation(
@@ -1313,68 +1213,40 @@ pub async fn list_documentation(
         bail!("page must be at least 1");
     }
     if !DOCUMENTATION_PAGE_SIZES.contains(&page_size) {
-        bail!("page_size must be one of 6, 12, 18, 24, 100, or 200");
+        bail!("page size must be one of 6, 12, 18, 24, 100, or 200");
     }
 
     // The table keeps its last search/page size/page in localStorage. Always
     // pass all three in the URL so a previous query cannot leak into this read.
-    let url = documentation_list_url(page_number, page_size, query.as_deref());
-    let (browser, handler_task, page, owns_browser) = open_page(&url).await?;
-    wait_for_text(&page, "En oversikt over alle dine dokumentasjoner").await?;
+    let filter = status.map(status_filter).transpose()?;
+    let url = documentation_list_url(page_number, page_size, query.as_deref(), filter);
+    let page = open_page(&url).await?;
     wait_for_documentation_rows(&page).await?;
 
-    if let Some(status) = status {
-        let label = match status {
-            DocumentationStatus::Draft => "Kladd",
-            DocumentationStatus::NeedsCorrection => "Må rettes",
-            DocumentationStatus::Approved => "Godkjent",
-            DocumentationStatus::Submitted | DocumentationStatus::InReview => "Til vurdering",
-            DocumentationStatus::Rejected => "Avvist",
-            DocumentationStatus::Unknown => "Alle",
-        };
-        let opened = page
-            .evaluate(
-                "() => { const button = Array.from(document.querySelectorAll('button')).find(button => (button.textContent || '').includes('Vis') && (button.textContent || '').includes('Alle')); if (!button) return false; button.click(); return true; }",
-            )
-            .await?
-            .into_value::<bool>()?;
-        if !opened {
-            finish(browser, handler_task, owns_browser).await?;
-            bail!("could not open the documentation status filter");
-        }
-        let label = serde_json::to_string(label)?;
-        let selected = page
-            .evaluate(format!(
-                "() => {{ const item = Array.from(document.querySelectorAll('.q-menu *')).find(element => (element.textContent || '').trim().startsWith({label})); if (!item) return false; item.click(); return true; }}"
-            ))
-            .await?
-            .into_value::<bool>()?;
-        if !selected {
-            finish(browser, handler_task, owns_browser).await?;
-            bail!("documentation status filter is not exposed by the current UI");
-        }
-        sleep(Duration::from_millis(500)).await;
-        wait_for_documentation_rows(&page).await?;
-    }
-
     let snapshot = documentation_list_snapshot(&page).await?;
-    let actual_page_size = snapshot.page_size.unwrap_or(page_size);
-    let items = parse_documentation_rows(snapshot.rows);
-    let result = DocumentationPage {
+    let mut items = parse_documentation_rows(snapshot.rows);
+    if let Some(status) = status {
+        for item in &mut items {
+            if item.status == DocumentationStatus::Unknown {
+                item.status = status;
+            } else if status_filter(item.status).ok() != filter {
+                bail!("the documentation table ignored the status filter");
+            }
+        }
+    }
+    Ok(DocumentationPage {
         page: page_number,
-        page_size: actual_page_size,
-        total: snapshot.total,
+        page_size: snapshot.page_size.unwrap_or(page_size),
+        total: snapshot.total.or(items.is_empty().then_some(0)),
         items,
-    };
-    finish(browser, handler_task, owns_browser).await?;
-    Ok(result)
+    })
 }
 
 pub async fn get_documentation(document_id: &str) -> Result<DocumentationRecord> {
     validate_documentation_id(document_id)?;
 
     let url = format!("{DOCUMENTATION_URL}/{document_id}");
-    let (browser, handler_task, page, owns_browser) = open_page(&url).await?;
+    let page = open_page(&url).await?;
     wait_for_text(&page, "Sist endret:").await?;
     wait_for_feedback_section(&page).await?;
     let _ = click_documentation_expansion(&page, "Vedlegg (").await?;
@@ -1382,18 +1254,16 @@ pub async fn get_documentation(document_id: &str) -> Result<DocumentationRecord>
     sleep(Duration::from_millis(250)).await;
     let actual_url = page.url().await?.unwrap_or_default();
     if actual_url.trim_end_matches('/') != url {
-        finish(browser, handler_task, owns_browser).await?;
         bail!(
             "requested document {document_id}, but the visible page has a different URL: {actual_url}"
         );
     }
     let snapshot = documentation_detail_snapshot(&page).await?;
     let result = documentation_record_from_detail(document_id.to_string(), actual_url, snapshot);
-    finish(browser, handler_task, owns_browser).await?;
     Ok(result)
 }
 
-fn validate_documentation_id(document_id: &str) -> Result<()> {
+pub fn validate_documentation_id(document_id: &str) -> Result<()> {
     if document_id.is_empty()
         || !document_id
             .chars()
@@ -1536,7 +1406,7 @@ fn documentation_id_from_url(url: &str) -> Option<String> {
 }
 
 async fn fill_new_documentation_form(
-    page: &chromiumoxide::Page,
+    page: &Page,
     title: &str,
     content: &str,
     target: &DocumentationTarget,
@@ -1550,7 +1420,7 @@ async fn fill_new_documentation_form(
 /// `replacement_target = None` deliberately leaves the existing selection
 /// untouched. This is used by updates that only change title/content.
 async fn fill_documentation_form(
-    page: &chromiumoxide::Page,
+    page: &Page,
     title: &str,
     content: &str,
     replacement_target: Option<&DocumentationTarget>,
@@ -1693,7 +1563,7 @@ async fn fill_documentation_form(
 
 /// Create/save a documentation entry through the visible Fagbrev form.
 ///
-/// This function is intentionally only called by the MCP layer after
+/// This function is intentionally only called after
 /// `confirm: true`. Opening this form itself may create a blank draft.
 pub async fn submit_documentation(
     title: &str,
@@ -1702,7 +1572,7 @@ pub async fn submit_documentation(
     confirm: bool,
 ) -> Result<DocumentationRecord> {
     if !confirm {
-        bail!("submit_documentation requires confirm=true before opening the form");
+        bail!("submit_documentation requires --confirm before opening the form");
     }
     validate_documentation_target(target)?;
     if target.delmal.is_some() {
@@ -1715,9 +1585,7 @@ pub async fn submit_documentation(
         bail!("content cannot be empty");
     }
 
-    let _write_turn = DOCUMENTATION_WRITE_TURN.lock().await;
-    let ((browser, handler_task, page, owns_browser), draft_id) =
-        documentation_picker_page().await?;
+    let (page, draft_id) = documentation_picker_page().await?;
     let result = async {
         let id = draft_id
             .as_deref()
@@ -1731,10 +1599,8 @@ pub async fn submit_documentation(
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let close_result = finish(browser, handler_task, owns_browser).await;
     let id = draft_id.as_deref();
     result.map_err(|error| with_blank_draft_hint(error, id))?;
-    close_result.map_err(|error| with_blank_draft_hint(error, id))?;
     let id = id.context("draft ID is unknown; check the documentation list before trying again")?;
     let record = get_documentation(id)
         .await
@@ -1744,7 +1610,7 @@ pub async fn submit_documentation(
     Ok(record)
 }
 
-async fn click_save(page: &chromiumoxide::Page) -> Result<()> {
+async fn click_save(page: &Page) -> Result<()> {
     let clicked: bool = page
         .evaluate(
             "() => { const button = Array.from(document.querySelectorAll('main button')).find(button => button.type === 'submit' && (button.textContent || '').trim() === 'Lagre'); if (!button) return false; button.click(); return true; }",
@@ -1758,7 +1624,7 @@ async fn click_save(page: &chromiumoxide::Page) -> Result<()> {
 }
 
 /// Saving must route from `/{id}/rediger` back to the record.
-async fn wait_for_saved_url(page: &chromiumoxide::Page) -> Result<String> {
+async fn wait_for_saved_url(page: &Page) -> Result<String> {
     let mut url = String::new();
     for _ in 0..20 {
         sleep(Duration::from_millis(250)).await;
@@ -1773,7 +1639,7 @@ async fn wait_for_saved_url(page: &chromiumoxide::Page) -> Result<String> {
     Ok(url)
 }
 
-async fn wait_for_edit_form(page: &chromiumoxide::Page) -> Result<()> {
+async fn wait_for_edit_form(page: &Page) -> Result<()> {
     for _ in 0..20 {
         let ready: bool = page
             .evaluate(
@@ -1804,7 +1670,7 @@ pub async fn update_documentation(
 ) -> Result<DocumentationRecord> {
     validate_documentation_id(document_id)?;
     if !confirm {
-        bail!("update_documentation requires confirm=true before opening the edit form");
+        bail!("update_documentation requires --confirm before opening the edit form");
     }
     if title.trim().is_empty() {
         bail!("title cannot be empty");
@@ -1824,7 +1690,6 @@ pub async fn update_documentation(
         }
     }
 
-    let _write_turn = DOCUMENTATION_WRITE_TURN.lock().await;
     let current = get_documentation(document_id).await?;
     if replacement_target.is_none() {
         let summary = current
@@ -1850,7 +1715,7 @@ pub async fn update_documentation(
     }
 
     let url = format!("{DOCUMENTATION_URL}/{document_id}/rediger");
-    let (browser, handler_task, page, owns_browser) = open_page(&url).await?;
+    let page = open_page(&url).await?;
     let result = async {
         wait_for_edit_form(&page).await?;
         if replacement_target.is_some() {
@@ -1869,11 +1734,7 @@ pub async fn update_documentation(
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let close_result = finish(browser, handler_task, owns_browser).await;
     result.with_context(|| {
-        format!("document {document_id} may have been modified; inspect this ID before retrying")
-    })?;
-    close_result.with_context(|| {
         format!("document {document_id} may have been modified; inspect this ID before retrying")
     })?;
 
@@ -1918,10 +1779,9 @@ pub async fn delete_documentation(
         bail!("expected_updated_at is required for safe documentation deletion");
     }
     if !confirm {
-        bail!("delete_documentation requires confirm=true before opening a documentation page");
+        bail!("delete_documentation requires --confirm before opening a documentation page");
     }
 
-    let _write_turn = DOCUMENTATION_WRITE_TURN.lock().await;
     let current = get_documentation(document_id).await?;
     if current.status != DocumentationStatus::Draft {
         bail!("refusing to delete a documentation record that is not a draft");
@@ -1939,9 +1799,10 @@ pub async fn delete_documentation(
     }
 
     let url = format!("{DOCUMENTATION_URL}/{document_id}");
-    let (browser, handler_task, page, owns_browser) = open_page(&url).await?;
+    let page = open_page(&url).await?;
     wait_for_text(&page, "Sist endret:").await?;
-    let result = async {
+
+    async {
         let delete_visible: bool = page
             .evaluate(
                 "() => Array.from(document.querySelectorAll('main button, main a')).some(element => /^(Slett|Slett dokumentasjon)$/.test((element.textContent || '').replace(/\\s+/g, ' ').trim()))",
@@ -1968,7 +1829,7 @@ pub async fn delete_documentation(
         }
         sleep(Duration::from_millis(750)).await;
         Ok(DeleteDocumentationResult {
-            outcome: "deleted".to_string(),
+            outcome: "unconfirmed".to_string(),
             confirmation_required: false,
             would_mutate: true,
             mutated: true,
@@ -1976,12 +1837,10 @@ pub async fn delete_documentation(
             expected_status,
             expected_updated_at: expected_updated_at.to_string(),
             status: Some(DocumentationStatus::Draft),
-            message: "The clearly labelled visible delete action was activated.".to_string(),
+            message: "The delete button was clicked; whether the document is gone has not been checked. Look it up before retrying.".to_string(),
         })
     }
-    .await;
-    finish(browser, handler_task, owns_browser).await?;
-    result
+    .await
 }
 
 fn delete_unsupported_result(
@@ -2013,7 +1872,7 @@ pub async fn request_approval(
     confirm: bool,
 ) -> Result<RequestApprovalResult> {
     if !confirm {
-        bail!("request_approval requires confirm=true before opening a documentation page");
+        bail!("request_approval requires --confirm before opening a documentation page");
     }
     validate_documentation_id(document_id)?;
     validate_documentation_target(target)?;
@@ -2028,9 +1887,8 @@ pub async fn request_approval(
         );
     }
 
-    let _write_turn = DOCUMENTATION_WRITE_TURN.lock().await;
     let url = format!("{DOCUMENTATION_URL}/{document_id}");
-    let (browser, handler_task, page, owns_browser) = open_page(&url).await?;
+    let page = open_page(&url).await?;
     let result = async {
         let snapshot = wait_for_text(&page, "Sist endret:").await?;
         if snapshot.url.trim_end_matches('/') != url || !snapshot.text.contains("Sist endret:") {
@@ -2082,22 +1940,12 @@ pub async fn request_approval(
         })
     }
     .await;
-    let close_result = finish(browser, handler_task, owns_browser).await;
     let mut result = result
         .with_context(|| format!("document {document_id}: inspect this ID before retrying"))?;
-    if let Err(error) = close_result {
-        if result.mutated {
-            result.message = format!(
-                "Submission may have been activated for document {document_id}, but the browser could not be closed: {error:#}. Inspect this ID before retrying."
-            );
-            return Ok(result);
-        }
-        return Err(error);
-    }
     if !result.mutated {
         return Ok(result);
     }
-    // Open a fresh page after releasing the shared-browser lock. A click alone
+    // Read back on a fresh page. A click alone
     // is never evidence that the server accepted the submission.
     for _ in 0..4 {
         sleep(Duration::from_millis(750)).await;
@@ -2117,34 +1965,10 @@ pub async fn request_approval(
     Ok(result)
 }
 
-pub async fn dashboard_overview() -> Result<DashboardOverview> {
-    let (browser, handler_task, page, owns_browser) = open_dashboard(false).await?;
-    if !page
-        .url()
-        .await?
-        .unwrap_or_default()
-        .trim_end_matches('/')
-        .ends_with("fagbrev.io/l")
-    {
-        page.goto(FAGBREV_URL).await?;
-        sleep(Duration::from_millis(750)).await;
-    }
-    let mut snapshot = page_snapshot(&page).await?;
-    for _ in 0..15 {
-        if is_authenticated(&snapshot) {
-            break;
-        }
-        sleep(Duration::from_millis(500)).await;
-        snapshot = page_snapshot(&page).await?;
-    }
-    let overview = dashboard_overview_from_snapshot(snapshot);
-    finish(browser, handler_task, owns_browser).await?;
-    Ok(overview)
-}
-
 pub async fn list_competency_goals() -> Result<Vec<CompetencyGoal>> {
-    let (browser, handler_task, page, owns_browser) = plan_page(false).await?;
-    let result = async {
+    let page = plan_page().await?;
+
+    async {
         let mut snapshot = page_snapshot(&page).await?;
         let mut goals = parse_goals_from_page_text(&snapshot.text);
         for _ in 0..20 {
@@ -2157,9 +1981,7 @@ pub async fn list_competency_goals() -> Result<Vec<CompetencyGoal>> {
         }
         Err(goal_list_error(&goals, &snapshot))
     }
-    .await;
-    finish(browser, handler_task, owns_browser).await?;
-    result
+    .await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2204,7 +2026,7 @@ const GOAL_ROOTS_JS: &str = r#"
 ///
 /// The list is read from the DOM because the goal description above it often
 /// contains a bulleted "Forslag til oppgaver" list that is not the delmål.
-async fn expand_goals(page: &chromiumoxide::Page, numbers: &[u8]) -> Result<Vec<ExpandedGoal>> {
+async fn expand_goals(page: &Page, numbers: &[u8]) -> Result<Vec<ExpandedGoal>> {
     let wanted = serde_json::to_string(numbers)?;
     let found: Vec<u8> = page
         .evaluate(format!(
@@ -2236,12 +2058,13 @@ async fn expand_goals(page: &chromiumoxide::Page, numbers: &[u8]) -> Result<Vec<
                 const countLine = (root?.querySelector('button.FExpantion-trigger')?.innerText || '').split('\n').map(normalize).find(line => /^\d+$/.test(line));
                 const status_count = countLine ? Number(countLine) : null;
                 // Structure renders before the per-goal/per-delmål counts arrive.
-                const countsLoaded = status_count !== null && delmal.every(item => item.status_count !== null);
+                const announced = Number((content?.innerText || '').match(/Delmål\s*\(\s*(\d+)\s*\)/)?.[1] || 0);
+                const countsLoaded = status_count !== null && delmal.length >= announced && delmal.every(item => item.status_count !== null);
                 return {{
                     number,
                     status_count,
                     ready: !!content && countsLoaded && (delmal.length > 0 || (root.innerText || '').includes('Se tilknyttede dokumentasjoner')),
-                    description: content?.querySelector('.ql-editor')?.innerText?.trim() || null,
+                    description: content?.querySelector('.ql-editor')?.innerText?.replace(/\n\s*\n+/g, '\n').trim() || null,
                     delmal
                 }};
             }});
@@ -2299,8 +2122,9 @@ pub async fn competency_goal(number: u8) -> Result<CompetencyGoalDetails> {
         bail!("goal number must be between 1 and 21");
     }
 
-    let (browser, handler_task, page, owns_browser) = plan_page(false).await?;
-    let result = async {
+    let page = plan_page().await?;
+
+    async {
         let goal = expand_goals(&page, &[number])
             .await?
             .pop()
@@ -2317,16 +2141,10 @@ pub async fn competency_goal(number: u8) -> Result<CompetencyGoalDetails> {
             attachments,
         })
     }
-    .await;
-    finish(browser, handler_task, owns_browser).await?;
-    result
+    .await
 }
 
-async fn delmal_title(
-    page: &chromiumoxide::Page,
-    goal_number: u8,
-    delmal_number: u16,
-) -> Result<String> {
+async fn delmal_title(page: &Page, goal_number: u8, delmal_number: u16) -> Result<String> {
     let goal = expand_goals(page, &[goal_number])
         .await?
         .pop()
@@ -2342,14 +2160,13 @@ async fn delmal_attachments(
     goal_number: u8,
     delmal_number: u16,
 ) -> Result<Vec<AttachmentMetadata>> {
-    let (browser, handler_task, page, owns_browser) = plan_page(false).await?;
-    let result = async {
+    let page = plan_page().await?;
+
+    async {
         let title = delmal_title(&page, goal_number, delmal_number).await?;
         competency_goal_attachment_snapshot(&page, goal_number, Some(&title)).await
     }
-    .await;
-    finish(browser, handler_task, owns_browser).await?;
-    result
+    .await
 }
 
 pub async fn list_delmal(goal_number: Option<u8>) -> Result<Vec<Delmal>> {
@@ -2363,12 +2180,11 @@ pub async fn list_delmal(goal_number: Option<u8>) -> Result<Vec<Delmal>> {
     // form has been observed to create a blank draft. Read delmål from the
     // existing training-plan UI instead, expanding every goal on one page.
     let goal_numbers = goal_number.map_or_else(|| (1..=21).collect(), |number| vec![number]);
-    let (browser, handler_task, page, owns_browser) = plan_page(false).await?;
-    let result = expand_goals(&page, &goal_numbers)
+    let page = plan_page().await?;
+
+    expand_goals(&page, &goal_numbers)
         .await
-        .map(|goals| goals.into_iter().flat_map(|goal| goal.delmal).collect());
-    finish(browser, handler_task, owns_browser).await?;
-    result
+        .map(|goals| goals.into_iter().flat_map(|goal| goal.delmal).collect())
 }
 
 pub async fn get_delmal(goal_number: u8, delmal_number: u16) -> Result<Delmal> {
@@ -2385,14 +2201,13 @@ pub async fn get_delmal(goal_number: u8, delmal_number: u16) -> Result<Delmal> {
 }
 
 pub async fn list_half_year_tasks() -> Result<Vec<HalfYearTask>> {
-    let (browser, handler_task, page, owns_browser) = half_year_page(false).await?;
-    let result = async {
+    let page = half_year_page().await?;
+
+    async {
         let snapshot = half_year_tasks_snapshot(&page).await?;
         Ok::<Vec<HalfYearTask>, anyhow::Error>(parse_half_year_tasks(snapshot))
     }
-    .await;
-    finish(browser, handler_task, owns_browser).await?;
-    result
+    .await
 }
 
 pub async fn get_half_year_task(ordinal: u8) -> Result<HalfYearTask> {
@@ -2598,8 +2413,7 @@ async fn wait_for_download(download_dir: &Path) -> Result<PathBuf> {
 }
 
 async fn download_from_page(
-    browser: &Browser,
-    page: &chromiumoxide::Page,
+    page: &Page,
     source: &AttachmentSource,
     ordinal: u32,
     delmal_title: Option<&str>,
@@ -2613,10 +2427,7 @@ async fn download_from_page(
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
         .as_nanos();
-    let download_dir = parent.join(format!(
-        ".fagbrev-mcp-download-{}-{suffix}",
-        std::process::id()
-    ));
+    let download_dir = parent.join(format!(".fagbrev-download-{}-{suffix}", std::process::id()));
     fs::create_dir(&download_dir).with_context(|| {
         format!(
             "could not create temporary download directory {}",
@@ -2624,15 +2435,7 @@ async fn download_from_page(
         )
     })?;
     let result = async {
-        browser
-            .execute(
-                SetDownloadBehaviorParams::builder()
-                    .behavior(SetDownloadBehaviorBehavior::Allow)
-                    .download_path(download_dir.to_string_lossy())
-                    .build()
-                    .map_err(|error| anyhow::anyhow!(error))?,
-            )
-            .await?;
+        session::allow_downloads(&download_dir).await?;
         let clicked: bool = page
             .evaluate(attachment_click_script(source, ordinal, delmal_title)?)
             .await?
@@ -2667,40 +2470,30 @@ pub async fn download_attachment(
         .with_context(|| format!("could not find attachment {ordinal} for the selected source"))?;
     let metadata = attachment.clone();
     let mut delmal_title_value = None;
-    let (browser, handler_task, page, owns_browser) = match &source {
+    let page = match &source {
         AttachmentSource::Documentation { document_id }
         | AttachmentSource::Feedback { document_id, .. } => {
-            let session = open_page(&format!("{DOCUMENTATION_URL}/{document_id}")).await?;
-            wait_for_text(&session.2, "Sist endret:").await?;
-            wait_for_feedback_section(&session.2).await?;
-            let _ = click_documentation_expansion(&session.2, "Vedlegg (").await?;
-            session
+            let page = open_page(&format!("{DOCUMENTATION_URL}/{document_id}")).await?;
+            wait_for_text(&page, "Sist endret:").await?;
+            wait_for_feedback_section(&page).await?;
+            let _ = click_documentation_expansion(&page, "Vedlegg (").await?;
+            page
         }
         AttachmentSource::CompetencyGoal { goal_number } => {
-            let session = plan_page(false).await?;
-            if let Err(error) = expand_goals(&session.2, &[*goal_number]).await {
-                finish(session.0, session.1, session.3).await?;
-                return Err(error);
-            }
-            session
+            let page = plan_page().await?;
+            expand_goals(&page, &[*goal_number]).await?;
+            page
         }
         AttachmentSource::Delmal {
             goal_number,
             delmal_number,
         } => {
-            let session = plan_page(false).await?;
-            match delmal_title(&session.2, *goal_number, *delmal_number).await {
-                Ok(title) => delmal_title_value = Some(title),
-                Err(error) => {
-                    finish(session.0, session.1, session.3).await?;
-                    return Err(error);
-                }
-            }
-            session
+            let page = plan_page().await?;
+            delmal_title_value = Some(delmal_title(&page, *goal_number, *delmal_number).await?);
+            page
         }
     };
     let result = download_from_page(
-        &browser,
         &page,
         &source,
         ordinal,
@@ -2709,7 +2502,8 @@ pub async fn download_attachment(
         overwrite,
     )
     .await;
-    let result = result.map(|bytes_written| AttachmentDownloadResult {
+
+    result.map(|bytes_written| AttachmentDownloadResult {
         source: source.clone(),
         attachment_ordinal: ordinal,
         name: metadata.name,
@@ -2717,131 +2511,69 @@ pub async fn download_attachment(
         output_path: output_path.display().to_string(),
         bytes_written,
         overwritten: overwrite,
-    });
-    finish(browser, handler_task, owns_browser).await?;
-    result
-}
-
-async fn finish(
-    browser: BrowserHandle,
-    handler_task: Option<tokio::task::JoinHandle<()>>,
-    close_browser: bool,
-) -> Result<()> {
-    match browser {
-        BrowserHandle::Owned(mut browser) => {
-            if close_browser {
-                browser.close().await?;
-                browser.wait().await?;
-            }
-        }
-        BrowserHandle::Shared { page, .. } => {
-            if let Err(error) = page.close().await {
-                tracing::debug!(%error, "could not close a shared-browser page");
-            }
-        }
-    }
-    if let Some(handler_task) = handler_task {
-        handler_task.abort();
-    }
-    Ok(())
-}
-
-pub async fn login() -> Result<()> {
-    let profile = profile_dir()?;
-    println!("Opening Fagbrev.io in a dedicated browser profile.");
-    println!("Profile: {}", profile.display());
-    println!(
-        "Complete the normal login in the browser window; no credentials are read by this CLI."
-    );
-
-    let (browser, handler_task, page, owns_browser) = open_dashboard(true).await?;
-    let result = timeout(LOGIN_WAIT, async {
-        loop {
-            let snapshot = page_snapshot(&page).await?;
-            if is_authenticated(&snapshot) {
-                return Ok::<PageSnapshot, anyhow::Error>(snapshot);
-            }
-            sleep(Duration::from_secs(2)).await;
-        }
     })
-    .await;
-
-    let output = match result {
-        Ok(Ok(snapshot)) => {
-            println!("Login detected on the authenticated dashboard.");
-            print_json(&dashboard_overview_from_snapshot(snapshot))
-        }
-        Ok(Err(error)) => Err(error),
-        Err(_) => bail!("timed out waiting for login; the browser profile was preserved"),
-    };
-
-    finish(browser, handler_task, owns_browser).await?;
-    output
-}
-
-pub async fn status() -> Result<()> {
-    print_json(&dashboard_overview().await?)
-}
-
-pub async fn inspect() -> Result<()> {
-    let (browser, handler_task, page, owns_browser) = open_dashboard(false).await?;
-    let snapshot = wait_for_text(&page, "Fagbrev").await?;
-    let result = print_json(&snapshot);
-    finish(browser, handler_task, owns_browser).await?;
-    result
-}
-
-pub fn logout() -> Result<()> {
-    let profile = profile_dir()?;
-    if !profile.exists() {
-        println!("No local browser profile exists.");
-        return Ok(());
-    }
-
-    print!(
-        "Remove the local Fagbrev browser profile at {}? [y/N] ",
-        profile.display()
-    );
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    if answer.trim().eq_ignore_ascii_case("y") {
-        std::fs::remove_dir_all(&profile)?;
-        println!("Local browser profile removed.");
-    } else {
-        println!("Kept the local browser profile.");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DocumentationDetailSnapshot, DocumentationRowSnapshot, DocumentationTableReadiness,
-        FeedbackSnapshot, HalfYearTaskSnapshot, PageSnapshot, dashboard_overview_from_snapshot,
-        delete_unsupported_result, documentation_list_url, documentation_page_size_for_limit,
-        documentation_record_from_detail, documentation_status_from_ui,
-        documentation_table_is_rendered, goal_list_error, goal_list_is_complete,
-        parse_documentation_rows, parse_expanded_goal_from_page_text, parse_feedback,
-        parse_goals_from_page_text, parse_half_year_tasks, validate_documentation_target,
+        DASHBOARD_EMPTY_SETTLE, DashboardSnapshot, DocumentationDetailSnapshot,
+        DocumentationRowSnapshot, DocumentationTableReadiness, FeedbackSnapshot,
+        HalfYearTaskSnapshot, PageSnapshot, SETTLE, dashboard_overview_from_snapshot,
+        dashboard_settle, delete_unsupported_result, documentation_list_url,
+        documentation_page_size_for_limit, documentation_record_from_detail,
+        documentation_status_from_ui, documentation_table_is_empty, goal_list_error,
+        goal_list_is_complete, parse_documentation_rows, parse_expanded_goal_from_page_text,
+        parse_feedback, parse_goals_from_page_text, parse_half_year_tasks,
+        validate_documentation_target,
     };
     use crate::data::{CompetencyGoalReference, Delmal, DocumentationStatus, DocumentationTarget};
 
     #[test]
     fn parses_dashboard_progress_and_counts() {
-        let overview = dashboard_overview_from_snapshot(PageSnapshot {
-            title: "Fagbrev - Oversikt".to_string(),
+        let overview = dashboard_overview_from_snapshot(DashboardSnapshot {
             url: "https://fagbrev.io/l".to_string(),
-            text: "Velkommen. Du har fullført 38% av læretiden din, skrevet 15 dokumentasjoner og hatt 4 vurderingssamtaler. 1 Dokumentasjoner som må rettes 0 Dokumentasjoner til vurdering 14 Godkjente dokumentasjoner".to_string(),
+            text: "Hei! Du har fullført 38\u{a0}% av læretiden din. 100 % oppmøte".to_string(),
+            signed_in: true,
+            counts: vec![
+                ("Må rettes".to_string(), 1),
+                ("Sendt".to_string(), 0),
+                ("Godkjent".to_string(), 14),
+            ],
+            ..DashboardSnapshot::default()
         });
 
-        assert!(overview.authenticated);
         assert_eq!(overview.progress_percent, Some(38));
-        assert_eq!(overview.documentations_written, Some(15));
-        assert_eq!(overview.assessment_conversations, Some(4));
-        assert_eq!(overview.documentations_needing_correction, Some(1));
-        assert_eq!(overview.documentations_to_review, Some(0));
-        assert_eq!(overview.approved_documentations, Some(14));
+        assert_eq!(overview.needs_correction, Some(1));
+        assert_eq!(overview.in_review, Some(0));
+        assert_eq!(overview.approved, Some(14));
+    }
+
+    #[test]
+    fn dashboard_placeholders_must_hold_longer_than_loaded_data() {
+        let mut snapshot = DashboardSnapshot::default();
+        assert_eq!(dashboard_settle(&snapshot), None);
+        snapshot.signed_in = true;
+        snapshot.counts = vec![("Godkjent".to_string(), 0)];
+        assert_eq!(dashboard_settle(&snapshot), Some(DASHBOARD_EMPTY_SETTLE));
+        snapshot.counts[0].1 = 14;
+        assert_eq!(dashboard_settle(&snapshot), Some(DASHBOARD_EMPTY_SETTLE));
+        snapshot.upcoming.push(crate::data::UpcomingItem {
+            title: "Samtale".to_string(),
+            when: None,
+        });
+        snapshot.waiting.push(crate::data::WaitingItem {
+            text: "Må rettes".to_string(),
+            url: String::new(),
+        });
+        assert_eq!(dashboard_settle(&snapshot), Some(SETTLE));
+    }
+
+    #[test]
+    fn hidden_dashboard_widgets_are_unknown_rather_than_zero() {
+        let overview = dashboard_overview_from_snapshot(DashboardSnapshot::default());
+        assert_eq!(overview.progress_percent, None);
+        assert_eq!(overview.needs_correction, None);
     }
 
     #[test]
@@ -2938,12 +2670,12 @@ mod tests {
     #[test]
     fn documentation_list_url_always_resets_search_state() {
         assert_eq!(
-            documentation_list_url(1, 100, None),
+            documentation_list_url(1, 100, None, None),
             "https://fagbrev.io/l/dokumentasjon?size=100&p=1&q="
         );
         assert_eq!(
-            documentation_list_url(2, 6, Some(" mål 12&x ")),
-            "https://fagbrev.io/l/dokumentasjon?size=6&p=2&q=m%C3%A5l%2012%26x"
+            documentation_list_url(2, 6, Some(" mål 12&x "), Some("Må rettes")),
+            "https://fagbrev.io/l/dokumentasjon?size=6&p=2&q=m%C3%A5l%2012%26x&status=M%C3%A5%20rettes"
         );
     }
 
@@ -3007,17 +2739,18 @@ mod tests {
         let readiness = DocumentationTableReadiness {
             has_table: true,
             linked_rows: 0,
-            body_text: "Søk\nViser\n0\nav 0".to_string(),
+            body_text: "Ingen dokumentasjoner funnet.".to_string(),
         };
 
-        assert!(documentation_table_is_rendered(&readiness));
-        assert!(!documentation_table_is_rendered(
-            &DocumentationTableReadiness {
+        assert_eq!(documentation_table_is_empty(&readiness), Some(true));
+        assert_eq!(
+            documentation_table_is_empty(&DocumentationTableReadiness {
                 has_table: true,
                 linked_rows: 0,
                 body_text: "Søk\nLaster inn".to_string(),
-            }
-        ));
+            }),
+            None
+        );
     }
 
     #[test]
@@ -3115,7 +2848,7 @@ mod tests {
                 status_label: Some("Godkjent".to_string()),
                 status_icon: Some("check-circle".to_string()),
                 status_color: Some("bg-positive".to_string()),
-                author: Some("Rune Alexander Laursen".to_string()),
+                author: Some("Kari Nordmann".to_string()),
                 timestamp: Some("20.06.2026 11:08".to_string()),
                 text: "Bra dokumentasjon.".to_string(),
                 attachments: vec![],
@@ -3126,10 +2859,7 @@ mod tests {
         assert_eq!(feedback[0].ordinal, 1);
         assert_eq!(feedback[0].document_id, "realDocumentId");
         assert_eq!(feedback[0].status, Some(DocumentationStatus::Approved));
-        assert_eq!(
-            feedback[0].author.as_deref(),
-            Some("Rune Alexander Laursen")
-        );
+        assert_eq!(feedback[0].author.as_deref(), Some("Kari Nordmann"));
         assert_eq!(feedback[0].timestamp.as_deref(), Some("20.06.2026 11:08"));
         assert_eq!(feedback[0].text, "Bra dokumentasjon.");
         assert!(feedback[0].attachments.is_empty());
@@ -3249,13 +2979,13 @@ mod tests {
         let submit_error = super::submit_documentation("title", "content", &target, false)
             .await
             .expect_err("unconfirmed submit must stop before browser access");
-        assert!(submit_error.to_string().contains("confirm=true"));
+        assert!(submit_error.to_string().contains("--confirm"));
 
         let approval_error =
             super::request_approval("document-123", "title", "content", &target, false)
                 .await
                 .expect_err("unconfirmed approval must stop before browser access");
-        assert!(approval_error.to_string().contains("confirm=true"));
+        assert!(approval_error.to_string().contains("--confirm"));
 
         let update_error = super::update_documentation(
             "document-123",
@@ -3267,7 +2997,7 @@ mod tests {
         )
         .await
         .expect_err("unconfirmed update must stop before browser access");
-        assert!(update_error.to_string().contains("confirm=true"));
+        assert!(update_error.to_string().contains("--confirm"));
 
         let delete_error = super::delete_documentation(
             "document-123",
@@ -3277,7 +3007,7 @@ mod tests {
         )
         .await
         .expect_err("unconfirmed delete must stop before browser access");
-        assert!(delete_error.to_string().contains("confirm=true"));
+        assert!(delete_error.to_string().contains("--confirm"));
     }
 
     #[test]

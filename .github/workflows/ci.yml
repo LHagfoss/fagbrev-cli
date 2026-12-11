@@ -1,107 +1,133 @@
-name: CI
+name: CI and release
 
+# Pull requests and main are checked; a v* tag on main is checked, then released.
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  test:
-    name: Test
-    runs-on: ubuntu-latest
+  platform:
+    name: Checks (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, platform: macos-aarch64 }
+          - { runner: ubuntu-24.04, platform: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, platform: linux-aarch64 }
+          - { runner: windows-2025, platform: windows-x86_64 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      ASSET: fagbrev-${{ matrix.platform }}
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The version comes from rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          components: rustfmt, clippy
-      - name: Check formatting
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Formatting
         run: cargo fmt --all -- --check
-      - name: Run tests
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
         run: cargo test --locked
-      - name: Check release helper syntax and dry run
-        run: |
-          bash -n scripts/release.sh
-          bash scripts/release.sh package \
-            --target x86_64-unknown-linux-gnu \
-            --version v0.1.0 \
-            --dry-run
-
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: clippy
-      - name: Run Clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
-
-  dependency-check:
-    name: Dependency check
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
-      - name: Validate locked dependency graph
-        run: |
-          cargo metadata --locked --format-version 1 --no-deps >/dev/null
-          cargo tree --locked --edges normal >/dev/null
-          git diff --exit-code -- Cargo.lock
-
-  build:
-    name: Release build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
-      - name: Build release binary
+      - name: Release build
         run: cargo build --locked --release
-
-  mcp-discovery:
-    name: MCP tools/list discovery
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-      - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
-      - name: Build release binary
-        run: cargo build --locked --release
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Discover MCP tools
+      - name: Verify the tag
+        if: github.ref_type == 'tag'
         run: |
-          npx --yes @modelcontextprotocol/inspector@2.6.0 \
-            --cli ./target/release/fagbrev-mcp mcp \
-            --method tools/list > inspector-tools.json
-          node -e '
-            const fs = require("fs");
-            const output = fs.readFileSync("inspector-tools.json", "utf8");
-            if (!output.includes("get_dashboard_overview") || !output.includes("tools")) {
-              console.error(output);
-              process.exit(1);
-            }
-          '
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(target/release/fagbrev --version | tr -d '\r')" = "fagbrev ${GITHUB_REF_NAME#v}"
+          git fetch --unshallow origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+      - name: Package and try the installer
+        if: runner.os != 'Windows'
+        run: |
+          mkdir dist
+          tar -czf "dist/$ASSET.tar.gz" -C target/release fagbrev
+          (cd dist && shasum -a 256 "$ASSET.tar.gz" > SHA256SUMS)
+          FAGBREV_INSTALL_ARTIFACTS="$PWD/dist" scripts/install.sh --bin-dir "$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/bin/fagbrev" --help
+          rm dist/SHA256SUMS
+      - name: Package and try the installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $name = "$env:ASSET.zip"
+          $archive = Join-Path dist $name
+          Compress-Archive -Path target/release/fagbrev.exe -DestinationPath $archive
+          $hash = (Get-FileHash -LiteralPath $archive).Hash
+          "$hash  $name" | Set-Content -Encoding ascii dist/SHA256SUMS
+          $env:FAGBREV_INSTALL_ARTIFACTS = (Resolve-Path dist).Path
+          $bin = Join-Path $env:RUNNER_TEMP bin
+          ./scripts/install.ps1 -BinDir $bin
+          & (Join-Path $bin 'fagbrev.exe') --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fagbrev-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    name: Checks
+    if: always()
+    needs: platform
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every platform to pass
+        env:
+          RESULT: ${{ needs.platform.result }}
+        run: test "$RESULT" = success
+
+  release:
+    name: Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fagbrev-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum fagbrev-{macos-aarch64,linux-x86_64,linux-aarch64}.tar.gz fagbrev-windows-x86_64.zip > SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/fagbrev-*
+      - name: Publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" SHA256SUMS fagbrev-*

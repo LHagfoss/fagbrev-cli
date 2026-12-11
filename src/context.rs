@@ -1,12 +1,12 @@
-//! Explicit, bounded context assembly for MCP callers.
+//! Explicit, bounded context assembly for agents.
 //!
 //! This module deliberately does not retain conversation memory. Each call
-//! performs fresh reads and returns the limits, sources, and warnings that
+//! performs fresh reads and returns the limits and warnings that
 //! explain exactly what was included.
 
 use anyhow::{Result, bail};
 
-use crate::{browser, data, drafts};
+use crate::{browser, data, session};
 
 const DEFAULT_MAX_DOCUMENTS: u32 = 5;
 const MAX_DOCUMENTS: u32 = 20;
@@ -33,22 +33,20 @@ pub async fn build(request: ContextRequest) -> Result<data::ContextBundle> {
     let mut warnings = Vec::new();
     if requested_limit > MAX_DOCUMENTS {
         warnings.push(format!(
-            "max_documents was limited to {MAX_DOCUMENTS}; context bundles are bounded."
+            "--max was limited to {MAX_DOCUMENTS}; context bundles are bounded."
         ));
     }
 
     let dashboard = match browser::dashboard_overview().await {
         Ok(value) => Some(value),
+        Err(error) if session::is_not_logged_in(&error) => return Err(error),
         Err(error) => {
             warnings.push(format!("Could not read dashboard: {error:#}"));
             None
         }
     };
-    let status = dashboard.as_ref().map(data::DashboardOverview::status);
 
-    let mut source_urls = vec!["https://fagbrev.io/l".to_string()];
     let learning_plan = if let Some(goal_number) = request.goal_number {
-        source_urls.push("https://fagbrev.io/l/laereplanmal".to_string());
         match browser::competency_goal(goal_number).await {
             Ok(goal) => Some(data::LearningPlanContext {
                 goal_number,
@@ -64,10 +62,7 @@ pub async fn build(request: ContextRequest) -> Result<data::ContextBundle> {
             }
         }
     } else {
-        warnings.push(
-            "No goal_number was selected; learning-plan details were omitted from this bundle."
-                .to_string(),
-        );
+        warnings.push("No goal included; add --goal N.".to_string());
         None
     };
 
@@ -87,9 +82,6 @@ pub async fn build(request: ContextRequest) -> Result<data::ContextBundle> {
         for document_id in ids.into_iter().take(max_documents as usize) {
             match browser::get_documentation(&document_id).await {
                 Ok(record) => {
-                    if let Some(url) = record.url.clone() {
-                        source_urls.push(url);
-                    }
                     let (record, truncated) =
                         bound_document(record, request.include_document_content);
                     if truncated {
@@ -112,20 +104,15 @@ pub async fn build(request: ContextRequest) -> Result<data::ContextBundle> {
                     || page.total.is_some_and(|total| total > max_documents)
                 {
                     warnings.push(format!(
-                        "Only the first {max_documents} documentation summaries were included; use document_ids for specific records."
+                        "Only the first {max_documents} documentation summaries were included; use --doc ID for specific ones."
                     ));
                 }
                 for record in page.items.into_iter().take(max_documents as usize) {
-                    if let Some(url) = record.url.clone() {
-                        source_urls.push(url);
-                    }
                     let (record, _) = bound_document(record, false);
                     documentation.push(record);
                 }
                 if request.include_document_content {
-                    warnings.push(
-                        "include_document_content was ignored for the default archive slice; select document_ids to include content.".to_string(),
-                    );
+                    warnings.push("--content needs --doc ID.".to_string());
                 }
             }
             Err(error) => {
@@ -135,15 +122,12 @@ pub async fn build(request: ContextRequest) -> Result<data::ContextBundle> {
     }
 
     Ok(data::ContextBundle {
-        retrieved_at: drafts::current_timestamp(),
-        source_urls,
         limits: data::ContextBundleLimits {
             max_documents,
             include_document_content: request.include_document_content && selected_ids,
             selected_document_ids: selected_ids,
         },
         dashboard,
-        status,
         learning_plan,
         documentation,
         warnings,
@@ -168,12 +152,7 @@ fn bound_document(
         *content = truncate(content, MAX_DOCUMENT_CONTENT_CHARS);
         truncated = true;
     }
-    if let Some(content_html) = record.content_html.as_mut()
-        && content_html.chars().count() > MAX_DOCUMENT_CONTENT_CHARS
-    {
-        *content_html = truncate(content_html, MAX_DOCUMENT_CONTENT_CHARS);
-        truncated = true;
-    }
+    record.content_html = None;
     (record, truncated)
 }
 
@@ -192,7 +171,7 @@ fn validate_documentation_id(document_id: &str) -> Result<()> {
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
     {
-        bail!("document_ids must contain IDs from Fagbrev documentation links");
+        bail!("--doc takes IDs from Fagbrev documentation links");
     }
     Ok(())
 }

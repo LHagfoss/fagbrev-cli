@@ -306,7 +306,6 @@ pub(crate) fn match_records(
                     documentation_id: source_id,
                     title: record.title.clone(),
                 },
-                target: record.target.clone(),
                 score: Some((score * 1000.0).round() / 1000.0),
                 excerpt: Some(short_excerpt(&source_text)),
                 reasons,
