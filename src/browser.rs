@@ -18,8 +18,7 @@ use crate::data::{
     LinkedDocumentationSummary, RequestApprovalResult, TrainingDay, UpcomingItem, WaitingItem,
 };
 use crate::session::{
-    self, PAGE_WAIT, PageSnapshot, open_page, page_snapshot, wait_for, wait_for_stable,
-    wait_for_text,
+    self, PAGE_WAIT, PageSnapshot, open_page, wait_for, wait_for_stable, wait_for_text,
 };
 
 const FAGBREV_URL: &str = "https://fagbrev.io/l";
@@ -67,7 +66,7 @@ struct DocumentationTableReadiness {
     body_text: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct DocumentationDetailSnapshot {
     title: Option<String>,
     status_label: Option<String>,
@@ -77,9 +76,14 @@ struct DocumentationDetailSnapshot {
     attachments: Vec<AttachmentMetadata>,
     target_text: Option<String>,
     feedback: Vec<FeedbackSnapshot>,
+    /// Rows the history says it has, and rows it shows.
+    #[serde(default)]
+    history_announced: Option<u32>,
+    #[serde(default)]
+    history_shown: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct FeedbackSnapshot {
     status_label: Option<String>,
     status_icon: Option<String>,
@@ -377,31 +381,26 @@ fn documentation_status_from_ui(
 }
 
 fn parse_feedback(document_id: &str, entries: Vec<FeedbackSnapshot>) -> Vec<FeedbackRecord> {
-    entries
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
-            let text = entry.text.trim().to_string();
-            (!text.is_empty()).then_some(FeedbackRecord {
-                ordinal: index as u32 + 1,
-                document_id: document_id.to_string(),
-                status: Some(documentation_status_from_ui(
-                    entry.status_label.as_deref(),
-                    entry.status_icon.as_deref(),
-                    entry.status_color.as_deref(),
-                ))
-                .filter(|status| *status != DocumentationStatus::Unknown),
-                author: entry
-                    .author
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty()),
-                timestamp: entry
-                    .timestamp
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty()),
-                text,
-                attachments: entry.attachments,
-            })
+    let filled = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    (1..)
+        .zip(entries)
+        .map(|(ordinal, entry)| FeedbackRecord {
+            ordinal,
+            document_id: document_id.to_string(),
+            status: Some(documentation_status_from_ui(
+                entry.status_label.as_deref(),
+                entry.status_icon.as_deref(),
+                entry.status_color.as_deref(),
+            ))
+            .filter(|status| *status != DocumentationStatus::Unknown),
+            author: filled(entry.author),
+            timestamp: filled(entry.timestamp),
+            text: entry.text.trim().to_string(),
+            attachments: entry.attachments,
         })
         .collect()
 }
@@ -705,15 +704,6 @@ fn goal_list_is_complete(goals: &[CompetencyGoal]) -> bool {
     goals.len() == 21 && (1..=21).all(|number| goals.iter().any(|goal| goal.number == number))
 }
 
-fn goal_list_error(goals: &[CompetencyGoal], snapshot: &PageSnapshot) -> anyhow::Error {
-    anyhow::anyhow!(
-        "could not parse the 21 competency goals from the authenticated læreplan page: found {} numbered goals (page title: {:?}, url: {:?}); the Fagbrev UI may still be loading or its goal layout may have changed",
-        goals.len(),
-        snapshot.title,
-        snapshot.url
-    )
-}
-
 /// The smallest page-size option exposed by the documentation table that can
 /// satisfy a bounded read. The caller still trims the returned rows to its
 /// requested limit.
@@ -729,129 +719,6 @@ fn numbered_heading(line: &str) -> Option<(u8, &str)> {
     let number = number.parse::<u8>().ok()?;
     let title = title.trim();
     (!title.is_empty()).then_some((number, title))
-}
-
-fn push_expanded_delmal(goal_number: u8, delmal: &mut Vec<Delmal>, current: &mut Option<String>) {
-    if let Some(title) = current.take()
-        && !title.ends_with(':')
-    {
-        delmal.push(Delmal {
-            goal_number,
-            number: Some(delmal.len() as u16 + 1),
-            title,
-            id: None,
-            status: None,
-            status_count: None,
-        });
-    }
-}
-
-fn parse_expanded_goal_from_page_text(
-    text: &str,
-    goal_number: u8,
-) -> (Option<String>, Option<u32>, Vec<Delmal>) {
-    let mut title = None;
-    let mut status_count = None;
-    let mut in_goal = false;
-    let mut delmal = Vec::new();
-    let mut current_title: Option<String> = None;
-    let mut pending_status_count = None;
-    let mut in_delmal_list = false;
-    let mut pending_delmal_count = None;
-
-    for raw_line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let line = raw_line.trim();
-        if let Some((number, heading)) = numbered_heading(line) {
-            if number == goal_number {
-                in_goal = true;
-                title = Some(heading.to_string());
-                status_count = pending_status_count.take();
-                current_title = None;
-                continue;
-            }
-            if in_goal && (1..=21).contains(&number) {
-                break;
-            }
-        }
-
-        if !in_goal {
-            if let Ok(value) = line.parse::<u32>() {
-                pending_status_count = Some(value);
-            }
-            continue;
-        }
-
-        if line.starts_with("Se tilknyttede dokumentasjoner")
-            || line == "Ny dokumentasjon"
-            || line.starts_with("Godkjent ")
-            || line.starts_with("Til vurdering")
-            || line.starts_with("Trenger endring")
-            || line.starts_with("Last ned ")
-        {
-            break;
-        }
-
-        // The rendered "Delmål ( N )" list is authoritative. Bullets above it
-        // belong to the goal description ("Forslag til oppgaver"), so drop them.
-        if is_delmal_list_heading(line) {
-            in_delmal_list = true;
-            delmal.clear();
-            current_title = None;
-            continue;
-        }
-        if in_delmal_list {
-            if let Ok(count) = line.parse::<u32>() {
-                pending_delmal_count = Some(count);
-            } else {
-                delmal.push(Delmal {
-                    goal_number,
-                    number: Some(delmal.len() as u16 + 1),
-                    title: line.to_string(),
-                    id: None,
-                    status: None,
-                    status_count: pending_delmal_count.take(),
-                });
-            }
-            continue;
-        }
-
-        if current_title.is_none() && line.parse::<u32>().is_ok() {
-            status_count = line.parse::<u32>().ok();
-            continue;
-        }
-
-        if let Some(activity) = line.strip_prefix("* ") {
-            push_expanded_delmal(goal_number, &mut delmal, &mut current_title);
-            let activity = activity.trim();
-            if !activity.ends_with(':') {
-                current_title = Some(activity.to_string());
-            }
-            continue;
-        }
-
-        if raw_line.chars().next().is_some_and(char::is_whitespace) {
-            if let Some(current) = current_title.as_mut() {
-                current.push(' ');
-                current.push_str(line);
-            }
-        } else {
-            // Unbulleted, non-indented text is a section heading or prose,
-            // not another part of the preceding work activity.
-            push_expanded_delmal(goal_number, &mut delmal, &mut current_title);
-        }
-    }
-
-    push_expanded_delmal(goal_number, &mut delmal, &mut current_title);
-
-    (title, status_count, delmal)
-}
-
-fn is_delmal_list_heading(line: &str) -> bool {
-    line.strip_prefix("Delmål")
-        .map(str::trim)
-        .and_then(|rest| rest.strip_prefix('('))
-        .and_then(|rest| rest.strip_suffix(')'))
-        .is_some_and(|count| count.trim().parse::<u32>().is_ok())
 }
 
 async fn competency_goal_attachment_snapshot(
@@ -1072,96 +939,123 @@ async fn wait_for_documentation_rows(page: &Page) -> Result<()> {
     Ok(())
 }
 
-async fn documentation_detail_snapshot(page: &Page) -> Result<DocumentationDetailSnapshot> {
-    page.evaluate(
-        r#"() => {
-            const main = document.querySelector('main');
-            const knownStatuses = ['Kladd', 'Godkjent', 'Må rettes', 'Trenger endring', 'Til vurdering', 'Sendt', 'Avvist'];
-            // The top status card is distinct from documentation text and feedback.
-            // If its structure changes, return unknown instead of guessing.
-            const statusCards = Array.from(main?.querySelectorAll('.vcard.bg-dark') || [])
-                .filter(card => !card.closest('.ql-editor') && card.querySelector('i[data-name], i[data-type]'));
-            const statusParagraphs = statusCards.flatMap(card => Array.from(card.querySelectorAll('p.text-lg.font-medium')))
-                .filter(element => knownStatuses.includes(element.innerText.trim()));
-            const statusParagraph = statusParagraphs.length === 1 ? statusParagraphs[0] : null;
-            const statusIcon = Array.from(main?.querySelectorAll('i[data-name], i[data-type]') || [])
-                .find(element => ['check-circle', 'edit', 'edit-2', 'clock'].includes(element.getAttribute('data-name') || element.getAttribute('data-type')));
-            const colorContainer = statusIcon?.closest('[class*="bg-"]');
-            const updated = Array.from(main?.querySelectorAll('small') || [])
-                .find(element => element.innerText.trim().startsWith('Sist endret:'));
-            const editors = Array.from(main?.querySelectorAll('.ql-editor') || []);
-            const content = editors.find(element => !element.classList.contains('fb-editor')) || editors[0];
-            const attachmentButton = Array.from(main?.querySelectorAll('button') || [])
-                .find(button => /^Vedlegg \(\d+\)$/.test(button.innerText.trim()));
-            const attachmentPanel = attachmentButton?.closest('.FExpantion');
-            const attachmentMetadata = root => Array.from(root?.querySelectorAll('.FFileViewerBtn') || [])
-                .map((element, index) => {
-                    const clickable = element.matches('a,button') ? element : element.querySelector('a,button') || element.closest('a,button');
-                    const rawUrl = clickable?.getAttribute('href') || clickable?.getAttribute('data-url') || element.getAttribute('data-url');
-                    let url = null;
-                    try {
-                        const parsed = rawUrl ? new URL(rawUrl, window.location.href) : null;
-                        url = parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : null;
-                    } catch (_) {}
-                    const name = (element.querySelector('.FFileViewerBtn-content span')?.innerText || clickable?.getAttribute('aria-label') || element.getAttribute('title') || element.innerText || '').trim() || null;
-                    const mime = clickable?.getAttribute('data-mime-type') || clickable?.getAttribute('data-mime') || element.getAttribute('data-mime-type') || null;
-                    const sizeValue = clickable?.getAttribute('data-size-bytes') || element.getAttribute('data-size-bytes');
-                    const parsedSize = sizeValue && /^\d+$/.test(sizeValue) ? Number(sizeValue) : null;
-                    return {ordinal: index + 1, name, url, mime_type: mime, size_bytes: parsedSize};
-                });
-            const attachments = attachmentMetadata(attachmentPanel);
-            const targetButton = Array.from(main?.querySelectorAll('button') || [])
-                .find(button => button.innerText.trim().startsWith('Se kompetansemål'));
-            const targetPanel = targetButton?.closest('.FExpantion');
-            const feedbackCard = Array.from(main?.querySelectorAll('.vcard') || [])
-                .find(card => Array.from(card.querySelectorAll('h3')).some(heading => heading.innerText.trim() === 'Tilbakemeldinger'));
-            const feedback = Array.from(feedbackCard?.querySelectorAll('.divide-y > div') || [])
-                .map(item => {
-                    const badge = item.querySelector('.FBadge');
-                    const icon = badge?.querySelector('i[data-name], i[data-type]');
-                    return {
-                        status_label: badge?.innerText.trim() || null,
-                        status_icon: icon?.getAttribute('data-name') || icon?.getAttribute('data-type') || null,
-                        status_color: null,
-                        author: item.querySelector('span')?.innerText.trim() || null,
-                        timestamp: item.querySelector('small')?.innerText.trim() || null,
-                        text: item.querySelector('p')?.innerText.trim() || '',
-                        attachments: attachmentMetadata(item)
-                    };
-                })
-            return {
-                title: main?.querySelector('h3')?.innerText.trim() || null,
-                status_label: statusParagraph?.innerText.trim() || null,
-                status_icon: statusIcon?.getAttribute('data-name') || statusIcon?.getAttribute('data-type') || null,
-                status_color: colorContainer?.className.match(/(?:^|\s)(bg-[^\s]+)/)?.[1] || null,
-                updated_at: updated?.innerText.replace(/^Sist endret:\s*/, '').trim() || null,
-                content_text: content?.innerText.trim() || null,
-                content_html: content?.innerHTML || null,
-                attachments,
-                target_text: targetPanel?.innerText.trim() || null,
-                feedback
-            };
-        }"#,
-    )
-    .await?
-    .into_value()
-    .map_err(Into::into)
+/// The feedback card on a document. Its rows are the document's whole history;
+/// only rows with a comment or a file are feedback, and their order is what
+/// feedback numbers refer to. Comments are rich text, whose list markers are
+/// drawn by CSS and so missing from `innerText`.
+const FEEDBACK_JS: &str = r#"
+    const feedbackCard = () => Array.from(document.querySelectorAll('main .vcard'))
+        .find(card => Array.from(card.querySelectorAll('h3')).some(heading => heading.innerText.trim() === 'Tilbakemeldinger'));
+    const feedbackRows = () => Array.from(feedbackCard()?.querySelectorAll('.divide-y > div') || []);
+    const feedbackText = row => {
+        const editor = row.querySelector('.ql-editor');
+        const blocks = editor ? Array.from(editor.children) : Array.from(row.querySelectorAll('p'));
+        return blocks.map(block => {
+            if (!['OL', 'UL'].includes(block.tagName)) return block.innerText.trim();
+            const counts = [];
+            return Array.from(block.querySelectorAll('li')).map(item => {
+                const depth = Number(item.className.match(/ql-indent-(\d+)/)?.[1] || 0);
+                counts.length = depth + 1;
+                counts[depth] = (counts[depth] || 0) + 1;
+                const kind = item.getAttribute('data-list') || (block.tagName === 'UL' ? 'bullet' : 'ordered');
+                return '  '.repeat(depth) + (kind === 'ordered' ? `${counts[depth]}. ` : '- ') + item.innerText.trim();
+            }).join('\n');
+        }).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    };
+    const feedbackEntries = () => feedbackRows().filter(row => feedbackText(row) || row.querySelector('.FFileViewerBtn'));
+"#;
+
+const DOCUMENTATION_DETAIL_JS: &str = r#"() => {
+        const main = document.querySelector('main');
+        const knownStatuses = ['Kladd', 'Godkjent', 'Må rettes', 'Trenger endring', 'Til vurdering', 'Sendt', 'Avvist'];
+        // The top status card is distinct from documentation text and feedback.
+        // If its structure changes, return unknown instead of guessing.
+        const statusCards = Array.from(main?.querySelectorAll('.vcard.bg-dark') || [])
+            .filter(card => !card.closest('.ql-editor') && card.querySelector('i[data-name], i[data-type]'));
+        const statusParagraphs = statusCards.flatMap(card => Array.from(card.querySelectorAll('p.text-lg.font-medium')))
+            .filter(element => knownStatuses.includes(element.innerText.trim()));
+        const statusParagraph = statusParagraphs.length === 1 ? statusParagraphs[0] : null;
+        const statusIcon = Array.from(main?.querySelectorAll('i[data-name], i[data-type]') || [])
+            .find(element => ['check-circle', 'edit', 'edit-2', 'clock'].includes(element.getAttribute('data-name') || element.getAttribute('data-type')));
+        const colorContainer = statusIcon?.closest('[class*="bg-"]');
+        const updated = Array.from(main?.querySelectorAll('small') || [])
+            .find(element => element.innerText.trim().startsWith('Sist endret:'));
+        const editors = Array.from(main?.querySelectorAll('.ql-editor') || []);
+        const content = editors.find(element => !feedbackCard()?.contains(element));
+        const attachmentButton = Array.from(main?.querySelectorAll('button') || [])
+            .find(button => /^Vedlegg \(\d+\)$/.test(button.innerText.trim()));
+        const attachmentPanel = attachmentButton?.closest('.FExpantion');
+        const attachmentMetadata = root => Array.from(root?.querySelectorAll('.FFileViewerBtn') || [])
+            .map((element, index) => {
+                const clickable = element.matches('a,button') ? element : element.querySelector('a,button') || element.closest('a,button');
+                const rawUrl = clickable?.getAttribute('href') || clickable?.getAttribute('data-url') || element.getAttribute('data-url');
+                let url = null;
+                try {
+                    const parsed = rawUrl ? new URL(rawUrl, window.location.href) : null;
+                    url = parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : null;
+                } catch (_) {}
+                const name = (element.querySelector('.FFileViewerBtn-content span')?.innerText || clickable?.getAttribute('aria-label') || element.getAttribute('title') || element.innerText || '').trim() || null;
+                const mime = clickable?.getAttribute('data-mime-type') || clickable?.getAttribute('data-mime') || element.getAttribute('data-mime-type') || null;
+                const sizeValue = clickable?.getAttribute('data-size-bytes') || element.getAttribute('data-size-bytes');
+                const parsedSize = sizeValue && /^\d+$/.test(sizeValue) ? Number(sizeValue) : null;
+                return {ordinal: index + 1, name, url, mime_type: mime, size_bytes: parsedSize};
+            });
+        const attachments = attachmentMetadata(attachmentPanel);
+        const targetButton = Array.from(main?.querySelectorAll('button') || [])
+            .find(button => button.innerText.trim().startsWith('Se kompetansemål'));
+        const targetPanel = targetButton?.closest('.FExpantion');
+        const feedback = feedbackEntries()
+            .map(item => {
+                const badge = item.querySelector('.FBadge');
+                const icon = badge?.querySelector('i[data-name], i[data-type]');
+                return {
+                    status_label: badge?.innerText.trim() || null,
+                    status_icon: icon?.getAttribute('data-name') || icon?.getAttribute('data-type') || null,
+                    status_color: null,
+                    author: item.querySelector('span')?.innerText.trim() || null,
+                    timestamp: item.querySelector('small')?.innerText.trim() || null,
+                    text: feedbackText(item),
+                    attachments: attachmentMetadata(item)
+                };
+            });
+        const announced = feedbackCard()?.innerText.match(/(\d+) oppføring/);
+        return {
+            title: main?.querySelector('h3')?.innerText.trim() || null,
+            status_label: statusParagraph?.innerText.trim() || null,
+            status_icon: statusIcon?.getAttribute('data-name') || statusIcon?.getAttribute('data-type') || null,
+            status_color: colorContainer?.className.match(/(?:^|\s)(bg-[^\s]+)/)?.[1] || null,
+            updated_at: updated?.innerText.replace(/^Sist endret:\s*/, '').trim() || null,
+            content_text: content?.innerText.trim() || null,
+            content_html: content?.innerHTML || null,
+            attachments,
+            target_text: targetPanel?.innerText.trim() || null,
+            feedback,
+            history_announced: announced ? Number(announced[1]) : null,
+            history_shown: feedbackRows().length
+        };
+    }"#;
+
+/// How long a document must hold still. The card's heading says how many rows
+/// it has; a document without any may still be loading them.
+fn documentation_detail_settle(snapshot: &DocumentationDetailSnapshot) -> Option<Duration> {
+    match snapshot.history_announced {
+        _ if snapshot.updated_at.is_none() => None,
+        Some(announced) if snapshot.history_shown < announced => None,
+        Some(_) if snapshot.history_shown > 0 => Some(SETTLE),
+        _ => Some(EMPTY_SETTLE),
+    }
 }
 
-async fn wait_for_feedback_section(page: &Page) -> Result<()> {
-    for _ in 0..20 {
-        let rendered: bool = page
-            .evaluate(
-                "() => { const card = Array.from(document.querySelectorAll('main .vcard')).find(element => Array.from(element.querySelectorAll('h3')).some(heading => heading.innerText.trim() === 'Tilbakemeldinger')); if (!card) return false; return !!card.querySelector('.divide-y > div') || (card.innerText || '').includes('Ingen tilbakemeldinger'); }",
-            )
-            .await?
-            .into_value()?;
-        if rendered {
-            return Ok(());
-        }
-        sleep(Duration::from_millis(250)).await;
-    }
-    Ok(())
+async fn documentation_detail_snapshot(page: &Page) -> Result<DocumentationDetailSnapshot> {
+    let script = format!("() => {{ {FEEDBACK_JS} return ({DOCUMENTATION_DETAIL_JS})(); }}");
+    wait_for_stable(
+        page,
+        "the document and its feedback",
+        PAGE_WAIT,
+        &script,
+        documentation_detail_settle,
+    )
+    .await
 }
 
 fn percent_encode(value: &str) -> String {
@@ -1248,10 +1142,8 @@ pub async fn get_documentation(document_id: &str) -> Result<DocumentationRecord>
     let url = format!("{DOCUMENTATION_URL}/{document_id}");
     let page = open_page(&url).await?;
     wait_for_text(&page, "Sist endret:").await?;
-    wait_for_feedback_section(&page).await?;
     let _ = click_documentation_expansion(&page, "Vedlegg (").await?;
     let _ = click_documentation_expansion(&page, "Se kompetansemål").await?;
-    sleep(Duration::from_millis(250)).await;
     let actual_url = page.url().await?.unwrap_or_default();
     if actual_url.trim_end_matches('/') != url {
         bail!(
@@ -1967,33 +1859,32 @@ pub async fn request_approval(
 
 pub async fn list_competency_goals() -> Result<Vec<CompetencyGoal>> {
     let page = plan_page().await?;
-
-    async {
-        let mut snapshot = page_snapshot(&page).await?;
-        let mut goals = parse_goals_from_page_text(&snapshot.text);
-        for _ in 0..20 {
-            if goal_list_is_complete(&goals) {
-                return Ok(goals);
-            }
-            sleep(Duration::from_millis(250)).await;
-            snapshot = page_snapshot(&page).await?;
-            goals = parse_goals_from_page_text(&snapshot.text);
-        }
-        Err(goal_list_error(&goals, &snapshot))
-    }
-    .await
+    let snapshot = wait_for_stable(
+        &page,
+        "the 21 competency goals",
+        PAGE_WAIT,
+        session::SNAPSHOT_JS,
+        |snapshot: &PageSnapshot| {
+            let goals = parse_goals_from_page_text(&snapshot.text);
+            let counted = goals.iter().any(|goal| goal.status_count > 0);
+            goal_list_is_complete(&goals).then_some(if counted { SETTLE } else { EMPTY_SETTLE })
+        },
+    )
+    .await?;
+    Ok(parse_goals_from_page_text(&snapshot.text))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct ExpandedGoalSnapshot {
     number: u8,
+    title: Option<String>,
     status_count: Option<u32>,
     ready: bool,
     description: Option<String>,
     delmal: Vec<DelmalSnapshot>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct DelmalSnapshot {
     title: String,
     status_count: Option<u32>,
@@ -2049,70 +1940,62 @@ async fn expand_goals(page: &Page, numbers: &[u8]) -> Result<Vec<ExpandedGoal>> 
         r#"() => {{
             {GOAL_ROOTS_JS}
             const roots = goalRoots({wanted});
-            return Array.from(roots.entries()).map(([number, {{ root }}]) => {{
+            return Array.from(roots.entries()).map(([number, {{ button, root }}]) => {{
                 const content = root?.querySelector('.FExpantion-content');
                 const delmal = Array.from(root?.querySelectorAll('[group="subGoals"]') || []).map(item => {{
                     const count = normalize(item.querySelector('small')?.innerText);
                     return {{ title: normalize(item.querySelector('p')?.innerText), status_count: /^\d+$/.test(count) ? Number(count) : null }};
                 }}).filter(item => item.title);
-                const countLine = (root?.querySelector('button.FExpantion-trigger')?.innerText || '').split('\n').map(normalize).find(line => /^\d+$/.test(line));
+                const lines = (button.innerText || '').split('\n').map(normalize);
+                const countLine = lines.find(line => /^\d+$/.test(line));
                 const status_count = countLine ? Number(countLine) : null;
-                // Structure renders before the per-goal/per-delmål counts arrive.
-                const announced = Number((content?.innerText || '').match(/Delmål\s*\(\s*(\d+)\s*\)/)?.[1] || 0);
+                // Opening one goal closes the others, so read `textContent`, which
+                // hidden text has too. Structure renders before the per-goal/per-delmål counts arrive.
+                const announced = Number((content?.textContent || '').match(/Delmål\s*\(\s*(\d+)\s*\)/)?.[1] || 0);
                 const countsLoaded = status_count !== null && delmal.length >= announced && delmal.every(item => item.status_count !== null);
                 return {{
                     number,
+                    title: lines.find(line => /^\d+\.\s/.test(line))?.replace(/^\d+\.\s+/, '') || null,
                     status_count,
-                    ready: !!content && countsLoaded && (delmal.length > 0 || (root.innerText || '').includes('Se tilknyttede dokumentasjoner')),
+                    ready: !!content && countsLoaded && (delmal.length > 0 || (root.textContent || '').includes('Se tilknyttede dokumentasjoner')),
                     description: content?.querySelector('.ql-editor')?.innerText?.replace(/\n\s*\n+/g, '\n').trim() || null,
                     delmal
                 }};
             }});
         }}"#
     );
-    let mut snapshots: Vec<ExpandedGoalSnapshot> = Vec::new();
-    for _ in 0..30 {
-        snapshots = page
-            .evaluate(snapshot_script.as_str())
-            .await?
-            .into_value()?;
-        if snapshots.iter().all(|snapshot| snapshot.ready) {
-            break;
-        }
-        sleep(Duration::from_millis(150)).await;
-    }
-
-    let text = page_snapshot(page).await?.text;
-    Ok(numbers
-        .iter()
-        .map(|&number| {
-            let (title, status_count, text_delmal) =
-                parse_expanded_goal_from_page_text(&text, number);
-            let snapshot = snapshots.iter().find(|snapshot| snapshot.number == number);
-            let delmal = match snapshot {
-                Some(snapshot) if snapshot.ready || !snapshot.delmal.is_empty() => snapshot
-                    .delmal
-                    .iter()
-                    .enumerate()
-                    .map(|(index, item)| Delmal {
-                        goal_number: number,
-                        number: Some(index as u16 + 1),
-                        title: item.title.clone(),
-                        id: None,
-                        status: None,
-                        status_count: item.status_count,
-                    })
-                    .collect(),
-                _ => text_delmal,
-            };
-            ExpandedGoal {
-                title,
-                status_count: snapshot
-                    .and_then(|snapshot| snapshot.status_count)
-                    .or(status_count),
-                description: snapshot.and_then(|snapshot| snapshot.description.clone()),
-                delmal,
-            }
+    let snapshots = wait_for_stable(
+        page,
+        "the expanded competency goals",
+        PAGE_WAIT,
+        &snapshot_script,
+        |snapshots: &Vec<ExpandedGoalSnapshot>| {
+            let ready =
+                snapshots.len() == numbers.len() && snapshots.iter().all(|snapshot| snapshot.ready);
+            let counted = snapshots
+                .iter()
+                .any(|snapshot| snapshot.status_count > Some(0));
+            ready.then_some(if counted { SETTLE } else { EMPTY_SETTLE })
+        },
+    )
+    .await?;
+    Ok(snapshots
+        .into_iter()
+        .map(|snapshot| ExpandedGoal {
+            title: snapshot.title,
+            status_count: snapshot.status_count,
+            description: snapshot.description,
+            delmal: (1..)
+                .zip(snapshot.delmal)
+                .map(|(ordinal, item)| Delmal {
+                    goal_number: snapshot.number,
+                    number: Some(ordinal),
+                    title: item.title,
+                    id: None,
+                    status: None,
+                    status_count: item.status_count,
+                })
+                .collect(),
         })
         .collect())
 }
@@ -2338,9 +2221,8 @@ fn attachment_click_script(
             Ok(format!(
                 r#"() => {{
                 {extractor}
-                const card = Array.from(document.querySelectorAll('main .vcard')).find(element => Array.from(element.querySelectorAll('h3')).some(heading => heading.innerText.trim() === 'Tilbakemeldinger'));
-                const entries = Array.from(card?.querySelectorAll('.divide-y > div') || []).filter(item => (item.querySelector('p')?.innerText || '').trim());
-                return attachment(entries[{feedback_index}], {index});
+                {FEEDBACK_JS}
+                return attachment(feedbackEntries()[{feedback_index}], {index});
             }}"#
             ))
         }
@@ -2390,6 +2272,10 @@ async fn wait_for_download(download_dir: &Path) -> Result<PathBuf> {
                 && path
                     .extension()
                     .is_none_or(|extension| extension != "crdownload")
+                // Chrome's own hidden file while a download is starting.
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
             {
                 candidates.push(path);
             }
@@ -2443,6 +2329,20 @@ async fn download_from_page(
         if !clicked {
             bail!("the selected attachment control is not exposed by the current Fagbrev UI");
         }
+        // The control opens a viewer; its "Last ned" button saves the file.
+        let _: bool = wait_for(
+            page,
+            "the attachment's download button",
+            PAGE_WAIT,
+            r#"() => {
+                const button = Array.from(document.querySelectorAll('.FFileViewerDialog-Header button'))
+                    .find(button => button.innerText.trim() === 'Last ned');
+                button?.click();
+                return !!button;
+            }"#,
+            |clicked| *clicked,
+        )
+        .await?;
         wait_for_download(&download_dir).await
     }
     .await;
@@ -2475,8 +2375,8 @@ pub async fn download_attachment(
         | AttachmentSource::Feedback { document_id, .. } => {
             let page = open_page(&format!("{DOCUMENTATION_URL}/{document_id}")).await?;
             wait_for_text(&page, "Sist endret:").await?;
-            wait_for_feedback_section(&page).await?;
             let _ = click_documentation_expansion(&page, "Vedlegg (").await?;
+            documentation_detail_snapshot(&page).await?;
             page
         }
         AttachmentSource::CompetencyGoal { goal_number } => {
@@ -2518,14 +2418,13 @@ pub async fn download_attachment(
 mod tests {
     use super::{
         DASHBOARD_EMPTY_SETTLE, DashboardSnapshot, DocumentationDetailSnapshot,
-        DocumentationRowSnapshot, DocumentationTableReadiness, FeedbackSnapshot,
-        HalfYearTaskSnapshot, PageSnapshot, SETTLE, dashboard_overview_from_snapshot,
-        dashboard_settle, delete_unsupported_result, documentation_list_url,
+        DocumentationRowSnapshot, DocumentationTableReadiness, EMPTY_SETTLE, FeedbackSnapshot,
+        HalfYearTaskSnapshot, SETTLE, dashboard_overview_from_snapshot, dashboard_settle,
+        delete_unsupported_result, documentation_detail_settle, documentation_list_url,
         documentation_page_size_for_limit, documentation_record_from_detail,
-        documentation_status_from_ui, documentation_table_is_empty, goal_list_error,
-        goal_list_is_complete, parse_documentation_rows, parse_expanded_goal_from_page_text,
-        parse_feedback, parse_goals_from_page_text, parse_half_year_tasks,
-        validate_documentation_target,
+        documentation_status_from_ui, documentation_table_is_empty, goal_list_is_complete,
+        parse_documentation_rows, parse_feedback, parse_goals_from_page_text,
+        parse_half_year_tasks, validate_documentation_target,
     };
     use crate::data::{CompetencyGoalReference, Delmal, DocumentationStatus, DocumentationTarget};
 
@@ -2602,19 +2501,10 @@ mod tests {
 
     #[test]
     fn detects_empty_or_partial_goal_results_instead_of_accepting_them() {
-        let snapshot = PageSnapshot {
-            title: "Fagbrev - Læreplanmål".to_string(),
-            url: "https://fagbrev.io/l/laereplanmal".to_string(),
-            text: "KOMPETANSEMÅL".to_string(),
-        };
-        let error = goal_list_error(&[], &snapshot);
-
         assert!(!goal_list_is_complete(&[]));
-        assert!(
-            error
-                .to_string()
-                .contains("could not parse the 21 competency goals")
-        );
+        let partial = parse_goals_from_page_text("1\n1. First\n0\n2. Second");
+        assert_eq!(partial.len(), 2);
+        assert!(!goal_list_is_complete(&partial));
     }
 
     #[test]
@@ -2625,46 +2515,6 @@ mod tests {
         assert_eq!(documentation_page_size_for_limit(20), 24);
         assert_eq!(documentation_page_size_for_limit(200), 200);
         assert_eq!(documentation_page_size_for_limit(201), 200);
-    }
-
-    #[test]
-    fn parses_expanded_goal_bullets_and_joins_wrapped_text() {
-        let (title, status_count, delmal) = parse_expanded_goal_from_page_text(
-            "1\n1. Parent goal\nPlanlegging:\n * First activity continued\n   text\n * Second activity\nUtvikling:\n * Third activity\nGjennom hele prosessen kan lærlingen bruke interne rutiner.\nSe tilknyttede dokumentasjoner (1)\n2\n2. Next goal",
-            1,
-        );
-
-        assert_eq!(title.as_deref(), Some("Parent goal"));
-        assert_eq!(status_count, Some(1));
-        assert_eq!(delmal.len(), 3);
-        assert_eq!(delmal[0].number, Some(1));
-        assert_eq!(delmal[0].title, "First activity continued text");
-        assert_eq!(delmal[2].goal_number, 1);
-    }
-
-    #[test]
-    fn prefers_the_rendered_delmal_list_over_suggested_task_bullets() {
-        let (title, status_count, delmal) = parse_expanded_goal_from_page_text(
-            "0\n12. Beskrive krav til infrastruktur\n\nForslag til oppgaver:\n * Lage og dokumentere nettverkskisse\n * Foreslå og begrunne mulige tilpasninger\n\nDelmål ( 3 )\n\n0\n\nForklare forskjeller på skytjenester og on-premise løsninger\n\n2\n\nLage og dokumentere nettverkskisse\n\n0\n\nDokumentere infrastrukturstandarder\n\nSe tilknyttede dokumentasjoner (0)\nNy dokumentasjon\n0\n13. Next goal",
-            12,
-        );
-
-        assert_eq!(title.as_deref(), Some("Beskrive krav til infrastruktur"));
-        assert_eq!(status_count, Some(0));
-        let titles = delmal
-            .iter()
-            .map(|item| item.title.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            titles,
-            [
-                "Forklare forskjeller på skytjenester og on-premise løsninger",
-                "Lage og dokumentere nettverkskisse",
-                "Dokumentere infrastrukturstandarder",
-            ]
-        );
-        assert_eq!(delmal[1].number, Some(2));
-        assert_eq!(delmal[1].status_count, Some(2));
     }
 
     #[test]
@@ -2774,7 +2624,9 @@ mod tests {
                 target_text: Some(
                     "LÆREPLAN\nLæreplan i IT-utviklerfaget\nKompetansemål og vurdering vg3 IT-utviklerfaget\n1 mål og 1 delmål\n15. Feilsøke kode\nDokumentere virksomhetens rutiner for feilsøking\n1 dok.".to_string(),
                 ),
-                feedback: vec![],
+                history_announced: None,
+ history_shown: 0,
+feedback: vec![],
             },
         );
 
@@ -2863,6 +2715,31 @@ mod tests {
         assert_eq!(feedback[0].timestamp.as_deref(), Some("20.06.2026 11:08"));
         assert_eq!(feedback[0].text, "Bra dokumentasjon.");
         assert!(feedback[0].attachments.is_empty());
+    }
+
+    #[test]
+    fn a_document_is_not_believed_before_its_whole_history_shows() {
+        let detail = |announced, shown| DocumentationDetailSnapshot {
+            title: None,
+            status_label: None,
+            updated_at: Some("20.06.2026 11:08".to_string()),
+            content_text: None,
+            content_html: None,
+            attachments: vec![],
+            target_text: None,
+            feedback: vec![],
+            history_announced: announced,
+            history_shown: shown,
+        };
+        assert_eq!(documentation_detail_settle(&detail(Some(2), 1)), None);
+        assert_eq!(
+            documentation_detail_settle(&detail(Some(2), 2)),
+            Some(SETTLE)
+        );
+        assert_eq!(
+            documentation_detail_settle(&detail(None, 0)),
+            Some(EMPTY_SETTLE)
+        );
     }
 
     #[test]
