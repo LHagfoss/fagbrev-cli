@@ -35,7 +35,7 @@ pub fn validate_output_path(output_path: &str, overwrite: bool) -> Result<PathBu
         bail!("refusing to write through a symbolic-link output path");
     }
     if path.exists() && !overwrite {
-        bail!("output_path already exists; set overwrite=true to replace it");
+        bail!("output_path already exists; pass --overwrite to replace it");
     }
     Ok(path.to_path_buf())
 }

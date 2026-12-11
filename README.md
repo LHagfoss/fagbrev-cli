@@ -1,100 +1,97 @@
-# Fagbrev MCP
+# fagbrev
 
-Fagbrev MCP lets an AI assistant read and manage your own Fagbrev.io apprenticeship dashboard.
+Read and write your own [Fagbrev.io](https://fagbrev.io) apprenticeship from the
+terminal. It is made for AI agents as much as for people: every command prints
+JSON, and nothing on Fagbrev.io changes without `--confirm`.
 
-It is a local Rust program. It uses a separate Chrome profile for your Fagbrev login and talks to an MCP client over `stdio` (standard input/output), or optionally over local Streamable HTTP.
+## Install
 
-## Quick start
+You need Google Chrome.
 
 ```bash
-cargo run -- login    # opens Chrome; log in normally
-cargo run -- status   # print a small dashboard summary
-cargo run -- mcp      # start the MCP server for your MCP client
-cargo run -- http     # optional HTTP server at http://127.0.0.1:3030/mcp
+# macOS (Apple Silicon) and Linux
+curl -fsSL https://raw.githubusercontent.com/LHagfoss/fagbrev-cli/main/scripts/install.sh | bash
+
+# Windows
+irm https://raw.githubusercontent.com/LHagfoss/fagbrev-cli/main/scripts/install.ps1 | iex
+
+# From source
+cargo install --git https://github.com/LHagfoss/fagbrev-cli --locked
 ```
 
-The login profile is stored in your operating system's application-data folder, outside this repository. Your password, cookies, and tokens are never printed or committed.
+The install scripts need a release from v0.2.0 on.
 
-The `mcp` command is the normal local stdio mode. Use `http` when an MCP client needs a URL. It binds only to `127.0.0.1:3030` by default. You can choose another IP and port with `--host` and `--port`, for example `cargo run -- http --host 127.0.0.1 --port 8787`. Supplying a non-loopback host explicitly can expose your data to the network, so only do that deliberately. The HTTP endpoint is `/mcp` and has no built-in authentication.
+Then log in once. A browser window opens, you log in, and it closes itself:
 
-## How it works
+```bash
+fagbrev login
+fagbrev status
+```
 
-1. `login` opens a dedicated Chrome profile.
-2. You log in to Fagbrev.io yourself.
-3. The MCP server reuses that saved browser session.
-4. Read tools open the dashboard and return structured JSON.
-5. Write tools show a preview first and need `confirm: true` before changing anything.
+## Commands
 
-The AI client keeps conversation context. The server also keeps explicitly saved drafts locally, but has no hidden conversation memory. Tool calls pass IDs, targets, and draft content explicitly.
+| Command | What it does |
+| --- | --- |
+| `login`, `logout` | Save or remove your login |
+| `status` | Progress, document counts and what is waiting for you |
+| `goals [N] [--delmal M]` | The 21 competency goals, or one with its delmål |
+| `tasks [N]` | The half-year tasks |
+| `docs [ID]` | Your documentation, with `--status`, `--query` and `--page`, or one document |
+| `feedback ID` | Feedback on a document |
+| `conversations`, `training` | Assessment conversations; courses and gatherings |
+| `attachments list\|download` | Files on a document, its feedback or a goal |
+| `context [--goal N]` | Status, documents and a goal in one read |
+| `reuse find\|template` | Earlier text that fits a goal, or a template for one |
+| `drafts list\|show\|save\|delete` | Drafts kept on this machine only |
+| `write submit\|update\|delete\|request-approval` | Change documentation on Fagbrev.io |
+| `inspect [PAGE]` | A page's visible text, for debugging |
 
-Use `save_draft` while writing, then review it with `get_drafts`; a draft can later provide the title, content, and target to `submit_documentation`, which still requires a separate confirmation.
+`fagbrev COMMAND --help` lists the options.
 
-## Available tools
+## Writing
 
-### Dashboard and learning plan
+Everything that changes Fagbrev.io is under `fagbrev write`. Without
+`--confirm` it prints a preview and opens no page.
 
-- `get_dashboard_overview` (`status_only: true` for the compact status summary)
-- `get_competency_goals` (all goals, one goal with its delmål, one delmål, or every delmål)
-- `get_half_year_tasks` (all six areas or one by ordinal)
+```bash
+fagbrev drafts save --goal 12 --title "Logging" --content-file logging.md
+fagbrev write submit --draft draft-123            # preview
+fagbrev write submit --draft draft-123 --confirm  # creates it
+```
 
-### Documentation
+`update` and `delete` also need the `updated_at` you last read, so they never
+overwrite something newer. `delete` only takes drafts.
 
-- `get_documentation` (list with paging/search/status filter, or one record by `document_id`)
-- `get_feedback` (all feedback on a record, or one entry by ordinal)
-- `list_attachments` and `download_attachment` (metadata and explicit local downloads; Fagbrev.io is not changed)
-- `find_reusable_content`
-- `make_documentation_template`
-- `save_draft` (create or update), `get_drafts` (list or read one), `delete_draft` (local-only)
-- `get_context_bundle` (bounded dashboard, plan, and documentation context; five summaries by default)
-- `submit_documentation`
-- `update_documentation` (including optional target replacement)
-- `delete_documentation` (draft-only; currently reports unsupported when no clear UI action exists)
-- `request_approval`
+## For agents
 
-Targets are passed as flat fields: `goal_number`, optional `goal_title`, and optional `delmal_number` + `delmal_title`. Every tool carries MCP annotations (read-only, destructive, idempotent, open-world hints), and the server sends `instructions` describing the preview-then-confirm workflow.
+[`skill/SKILL.md`](skill/SKILL.md) teaches an agent the commands. Copy or link
+its folder into your agent's skills as `fagbrev`. Because reads and writes are
+separate commands, you can allow `fagbrev` and still be asked about
+`fagbrev write`.
 
-The competency goals and delmål are read-only learning-plan data. Documentation is the user-owned data that can be created or changed.
+Failures are one JSON object on stderr, `{"ok": false, "code": ..., "error": ...}`.
+The exit code is 1 for a failure, 2 for wrong usage and 3 when you need to log in.
 
-Read tools use bounded pages by default. Ask for a specific documentation page or limit when you need more records; context reads never load the whole archive implicitly.
+## Coming from the MCP server
 
-Attachment downloads use the visible Fagbrev control, are limited to 25 MiB, require an absolute output path, and refuse to overwrite unless `overwrite: true` is explicit. Some learning-plan or delmål pages may not expose independent attachment controls; those calls return a clear error.
+v0.2.0 replaces the `fagbrev-mcp` server with this command. Your login and
+drafts carry over. Remove the server from your MCP client and the old
+`fagbrev-mcp` binary.
 
-## Safe writing
+## Privacy
 
-All documentation writes are preview-only by default. `submit_documentation`, `update_documentation`, `delete_documentation`, and `request_approval` require `confirm: true` before using visible Fagbrev.io controls. Updates and deletes also require an exact `updated_at` value from `get_documentation`; deletion is draft-only. The new-documentation form may create a blank draft when opened, so that warning is included in the create preview.
+The login is a separate Chrome profile in your system's application-data folder.
+Passwords, cookies and tokens are never printed, and nothing is sent anywhere
+but Fagbrev.io. It only does what you could do on the page yourself.
 
 ## Development
 
 ```bash
 cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-cargo run -- inspect
 ```
 
-The repository pins its CI/release compiler in [`rust-toolchain.toml`](rust-toolchain.toml).
-Run the local release checks with:
-
-```bash
-bash scripts/release.sh check
-bash -n scripts/release.sh
-```
-
-Pull requests to `main` run formatting, tests, Clippy, dependency-lock resolution,
-a locked release build, and MCP `tools/list` discovery. A release is created by pushing a matching `v*` tag
-whose commit is reachable from `main`; the workflow publishes macOS Apple Silicon,
-Linux x86_64, and Windows x86_64 archives with `SHA256SUMS` and build provenance.
-
-See [`AGENTS.md`](AGENTS.md) for the technical architecture, data flow, tool contracts, and implementation notes.
-
-## Security and privacy
-
-This project handles apprenticeship records and potentially personal or employer-confidential information.
-
-- Never put passwords, one-time codes, cookies, Firebase tokens, or personal dashboard exports in Git.
-- Keep the MCP server local by default.
-- Use least-privilege access and read-only operations wherever possible.
-- Require confirmation for every external write.
-- Avoid logging full documentation text unless the user explicitly enables it.
-- Respect Fagbrev.io's terms, robots/access policies, and rate limits.
-- If this becomes a shared or hosted service, add proper user consent, isolation, encryption, retention rules, and an authorization review before using it with anyone else's account.
+CI runs these on macOS, Linux and Windows. Pushing a `vX.Y.Z` tag that matches
+`Cargo.toml` and is on `main` publishes a release. [`AGENTS.md`](AGENTS.md)
+explains how it works inside.

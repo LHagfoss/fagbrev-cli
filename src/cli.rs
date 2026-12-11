@@ -1,13 +1,17 @@
-use std::net::{IpAddr, SocketAddr};
-
-use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-pub const DEFAULT_HTTP_HOST: &str = "127.0.0.1";
-pub const DEFAULT_HTTP_PORT: u16 = 3030;
+use crate::{browser::InspectPage, data::DocumentationStatus};
 
 #[derive(Debug, Parser)]
-#[command(name = "fagbrev", about = "Local tools for a Fagbrev.io dashboard")]
+#[command(
+    name = "fagbrev",
+    version,
+    about = "Read and write your Fagbrev.io apprenticeship from the terminal",
+    long_about = "Read and write your Fagbrev.io apprenticeship from the terminal.\n\n\
+        Every command prints JSON on stdout. Errors are one JSON object on stderr.\n\
+        Commands under `write` only preview until --confirm.",
+    after_help = "Exit codes: 0 ok, 1 failed, 2 wrong usage, 3 not logged in."
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -15,74 +19,349 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Open a dedicated browser profile and wait for a normal Fagbrev login.
+    /// Log in to Fagbrev.io in a browser window
     Login,
-    /// Read and print the dashboard overview.
+    /// Remove the saved login
+    Logout {
+        /// Remove it without asking
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show progress, document counts and what is waiting
     Status,
-    /// Print sanitized page data while developing the browser adapter.
-    Inspect,
-    /// Run the MCP server over stdin/stdout.
-    Mcp,
-    /// Run the MCP server over local Streamable HTTP.
-    Http(HttpOptions),
-    /// Remove the local browser profile after an explicit confirmation.
-    Logout,
+    /// List the 21 competency goals, or show one with its delmål
+    Goals {
+        /// Goal number
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=21))]
+        goal: Option<u8>,
+        /// Show only this delmål
+        #[arg(long, requires = "goal", value_parser = clap::value_parser!(u16).range(1..))]
+        delmal: Option<u16>,
+        /// List the delmål of every goal
+        #[arg(long, conflicts_with = "goal")]
+        all_delmal: bool,
+    },
+    /// List the six half-year tasks, or show one
+    Tasks {
+        /// Task number
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=6))]
+        task: Option<u8>,
+    },
+    /// List documentation, or show one document
+    Docs(DocsArgs),
+    /// Show the feedback on a document
+    Feedback {
+        /// Document ID
+        id: String,
+        /// Show only this entry (1 is the newest)
+        number: Option<u32>,
+    },
+    /// List assessment conversations
+    Conversations,
+    /// List courses and gatherings
+    Training,
+    /// List or download attachments
+    #[command(subcommand)]
+    Attachments(AttachmentsCommand),
+    /// Show status, documents and optionally a goal in one go
+    Context {
+        /// Include this goal and its delmål
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=21))]
+        goal: Option<u8>,
+        /// Include this document (repeatable) instead of the newest ones
+        #[arg(long = "doc", value_name = "ID")]
+        docs: Vec<String>,
+        /// How many documents at most
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
+        max: u32,
+        /// Include the text of the --doc documents
+        #[arg(long, requires = "docs")]
+        content: bool,
+    },
+    /// Find earlier documentation that fits a goal, or build a template
+    #[command(subcommand)]
+    Reuse(ReuseCommand),
+    /// Work on drafts stored on this machine only
+    #[command(subcommand)]
+    Drafts(DraftsCommand),
+    /// Change documentation on Fagbrev.io (previews until --confirm)
+    #[command(subcommand)]
+    Write(WriteCommand),
+    /// Print a page's visible text, for debugging
+    Inspect {
+        #[arg(value_enum, default_value = "dashboard")]
+        page: InspectPage,
+    },
 }
 
-#[derive(Debug, Clone, Args)]
-pub struct HttpOptions {
-    /// Interface/IP address to bind. Defaults to loopback; non-loopback binds are explicit.
-    #[arg(long, default_value = DEFAULT_HTTP_HOST)]
-    pub host: String,
-    /// TCP port for the MCP endpoint.
-    #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
-    pub port: u16,
+#[derive(Debug, Args)]
+pub struct DocsArgs {
+    /// Document ID
+    #[arg(conflicts_with_all = ["page", "size", "query", "status"])]
+    pub id: Option<String>,
+    /// Include the document's HTML
+    #[arg(long, requires = "id")]
+    pub html: bool,
+    /// Page number
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub page: u32,
+    /// Documents per page: 6, 12, 18, 24, 100 or 200
+    #[arg(long, default_value_t = 24)]
+    pub size: u32,
+    /// Search text
+    #[arg(long)]
+    pub query: Option<String>,
+    /// Only this status
+    #[arg(long, value_enum)]
+    pub status: Option<DocumentationStatus>,
 }
 
-impl HttpOptions {
-    pub fn bind_addr(&self) -> Result<SocketAddr> {
-        let host = self.host.parse::<IpAddr>().with_context(|| {
-            format!("invalid HTTP bind host {:?}; use an IP address", self.host)
-        })?;
-        Ok(SocketAddr::new(host, self.port))
-    }
+#[derive(Debug, Subcommand)]
+pub enum AttachmentsCommand {
+    /// List attachments
+    List {
+        #[command(flatten)]
+        source: SourceArgs,
+    },
+    /// Save one attachment to a file (25 MiB at most)
+    Download {
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Attachment number from `attachments list`
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        number: u32,
+        /// File to write
+        #[arg(long, short)]
+        output: std::path::PathBuf,
+        /// Replace the file if it exists
+        #[arg(long)]
+        overwrite: bool,
+    },
+}
+
+/// Where attachments hang: a document, its feedback, a goal or a delmål.
+#[derive(Debug, Args)]
+#[group(skip)]
+pub struct SourceArgs {
+    /// Document ID
+    #[arg(
+        long,
+        value_name = "ID",
+        required_unless_present = "goal",
+        conflicts_with = "goal"
+    )]
+    pub doc: Option<String>,
+    /// This feedback entry on the document
+    #[arg(long, requires = "doc", conflicts_with = "goal", value_parser = clap::value_parser!(u32).range(1..))]
+    pub feedback: Option<u32>,
+    /// Competency goal number
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=21))]
+    pub goal: Option<u8>,
+    /// This delmål of the goal
+    #[arg(long, requires = "goal", conflicts_with = "doc", value_parser = clap::value_parser!(u16).range(1..))]
+    pub delmal: Option<u16>,
+}
+
+#[derive(Debug, Args)]
+pub struct TargetArgs {
+    /// Competency goal number
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=21))]
+    pub goal: u8,
+    /// Delmål number within the goal
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub delmal: Option<u16>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReuseCommand {
+    /// Find documentation whose text overlaps a goal
+    Find {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Words that must match too
+        #[arg(long)]
+        query: Option<String>,
+        /// Only look in this document (repeatable)
+        #[arg(long = "doc", value_name = "ID")]
+        docs: Vec<String>,
+        /// Only look in documents with this status
+        #[arg(long, value_enum)]
+        status: Option<DocumentationStatus>,
+        /// How many suggestions at most
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Build a template for a goal; saves nothing
+    Template {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Title of the template
+        #[arg(long)]
+        title: Option<String>,
+        /// Include this document as reference (repeatable)
+        #[arg(long = "doc", value_name = "ID")]
+        docs: Vec<String>,
+        /// Notes to put above the template
+        #[arg(long)]
+        notes: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DraftsCommand {
+    /// List drafts
+    List {
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Show one draft
+    Show { id: String },
+    /// Create a draft, or replace one with --id and --version
+    Save {
+        /// Draft to replace
+        #[arg(long, requires = "version")]
+        id: Option<String>,
+        /// The draft's current version
+        #[arg(long, requires = "id")]
+        version: Option<u64>,
+        #[arg(long)]
+        title: String,
+        /// File with the text, or - for stdin
+        #[arg(long, value_name = "FILE")]
+        content_file: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Document the draft builds on (repeatable)
+        #[arg(long = "doc", value_name = "ID")]
+        docs: Vec<String>,
+    },
+    /// Delete a draft from this machine
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WriteCommand {
+    /// Create a new document
+    Submit {
+        #[command(flatten)]
+        entry: EntryArgs,
+        /// Really create it
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Replace a document's title and text
+    Update {
+        /// Document ID
+        id: String,
+        #[command(flatten)]
+        entry: EntryArgs,
+        /// The document's exact `updated_at` from `fagbrev docs ID`
+        #[arg(long, value_name = "TIMESTAMP")]
+        updated_at: String,
+        /// Really save it
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Delete a document that is still a draft
+    Delete {
+        /// Document ID
+        id: String,
+        /// The document's exact `updated_at` from `fagbrev docs ID`
+        #[arg(long, value_name = "TIMESTAMP")]
+        updated_at: String,
+        /// Really delete it
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Send a document in for approval, if it still holds exactly this
+    RequestApproval {
+        /// Document ID
+        id: String,
+        #[command(flatten)]
+        entry: EntryArgs,
+        /// Really send it
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// A document's title, text and goal, given directly or taken from a draft.
+#[derive(Debug, Args)]
+#[group(skip)]
+pub struct EntryArgs {
+    /// Take title, text and goal from this local draft
+    #[arg(long, value_name = "ID", conflicts_with_all = ["title", "content_file", "goal"])]
+    pub draft: Option<String>,
+    #[arg(long, required_unless_present = "draft")]
+    pub title: Option<String>,
+    /// File with the text, or - for stdin
+    #[arg(long, value_name = "FILE", required_unless_present = "draft")]
+    pub content_file: Option<String>,
+    /// Competency goal number (`update` keeps the current goal without it)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=21))]
+    pub goal: Option<u8>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command, DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, HttpOptions};
-    use clap::Parser;
+    use super::*;
+    use clap::{CommandFactory, error::ErrorKind};
 
-    #[test]
-    fn http_defaults_to_loopback_and_safe_port() {
-        let cli = Cli::try_parse_from(["fagbrev", "http"]).expect("valid CLI");
-        let Command::Http(options) = cli.command else {
-            panic!("expected HTTP command");
-        };
-
-        assert_eq!(options.host, DEFAULT_HTTP_HOST);
-        assert_eq!(options.port, DEFAULT_HTTP_PORT);
-        assert_eq!(options.bind_addr().unwrap().to_string(), "127.0.0.1:3030");
+    fn parse(line: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("fagbrev").chain(line.split_whitespace()))
     }
 
     #[test]
-    fn http_accepts_explicit_host_and_port() {
-        let cli = Cli::try_parse_from(["fagbrev", "http", "--host", "127.0.0.2", "--port", "8765"])
-            .expect("valid CLI");
-        let Command::Http(options) = cli.command else {
-            panic!("expected HTTP command");
-        };
-
-        assert_eq!(options.bind_addr().unwrap().to_string(), "127.0.0.2:8765");
+    fn command_tree_is_valid() {
+        Cli::command().debug_assert();
     }
 
     #[test]
-    fn http_rejects_non_ip_host() {
-        let options = HttpOptions {
-            host: "localhost".to_string(),
-            port: DEFAULT_HTTP_PORT,
-        };
+    fn writes_preview_unless_confirmed() {
+        let cli = parse("write submit --title T --content-file - --goal 3").unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Write(WriteCommand::Submit { confirm: false, .. })
+        ));
+        let cli = parse("write delete doc1 --updated-at x --confirm").unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Write(WriteCommand::Delete { confirm: true, .. })
+        ));
+    }
 
-        assert!(options.bind_addr().is_err());
+    #[test]
+    fn rejects_values_the_site_does_not_have() {
+        for line in [
+            "goals 22",
+            "goals 0",
+            "tasks 7",
+            "docs --page 0",
+            "docs --status unknown",
+            "goals 1 --delmal 0",
+            "attachments list",
+            "attachments list --doc a --goal 1",
+            "attachments list --doc a --delmal 1",
+            "attachments list --goal 1 --feedback 1",
+            "docs a --query b",
+            "drafts save --id a --title T --content-file - --goal 1",
+            "write submit --draft a --title T",
+            "write submit --title T",
+        ] {
+            assert!(parse(line).is_err(), "{line} should be refused");
+        }
+        assert_eq!(
+            parse("write update doc1 --draft d").unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn statuses_use_the_names_the_json_uses() {
+        let cli = parse("docs --status needs_correction").unwrap();
+        let Command::Docs(args) = cli.command else {
+            panic!("expected docs");
+        };
+        assert_eq!(args.status, Some(DocumentationStatus::NeedsCorrection));
     }
 }

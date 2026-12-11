@@ -13,9 +13,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use directories::ProjectDirs;
 
-use crate::{browser, data};
+use crate::{browser, data, paths};
 
 const DRAFTS_DIRECTORY: &str = "drafts";
 const MAX_DRAFTS: u32 = 100;
@@ -31,9 +30,7 @@ pub struct DraftStore {
 
 impl DraftStore {
     pub fn from_app_data() -> Result<Self> {
-        let project_dirs = ProjectDirs::from("io", "fagbrev", "fagbrev-mcp")
-            .context("could not determine an OS application-data directory")?;
-        Ok(Self::new(project_dirs.data_dir().join(DRAFTS_DIRECTORY)))
+        Ok(Self::new(paths::data_dir()?.join(DRAFTS_DIRECTORY)))
     }
 
     pub fn new(directory: impl Into<PathBuf>) -> Self {
@@ -264,19 +261,22 @@ fn validate_fields(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::SystemTime};
+    use std::{
+        fs,
+        sync::atomic::{AtomicU32, Ordering},
+    };
 
     use super::DraftStore;
     use crate::data::{CompetencyGoalReference, Delmal, DocumentationTarget, LocalDraftStatus};
 
     fn temporary_store() -> DraftStore {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let directory = std::env::temp_dir().join(format!(
-            "fagbrev-mcp-drafts-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock should be after epoch")
-                .as_nanos()
+            "fagbrev-drafts-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        let _ = fs::remove_dir_all(&directory);
         DraftStore::new(directory)
     }
 
